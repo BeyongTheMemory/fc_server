@@ -74,6 +74,7 @@ go run .
 | `MIN_SECONDS_PER_STAGE` | `0` | 每关最短耗时(秒),快于 关卡数×该值 的成绩被拒;0 为关闭 |
 | `GAME_RECORD_QUEUE_MAX` | `100000` | 游戏记录、成就各自在 Redis 中等待写入 MySQL 的最大积压条数,满了返回 503 |
 | `REBUILD_PLAYER_FROM_DB` | `false` | `true` 时启动前从 MySQL 按版本恢复玩家资料(Redis 丢失后、开放登录前使用) |
+| `REBUILD_GAME_HISTORY_FROM_DB` | `false` | `true` 时启动前从 MySQL 回填每个玩家最近 100 局历史摘要(Redis 丢失后使用) |
 
 认证类变量写错(如 `AUTH_SESSION_TTL=abc`)会让启动失败,而不是静默回退默认值。
 
@@ -145,7 +146,23 @@ curl -s -X POST localhost:8081/fetch_rank -H "Authorization: Bearer $TOKEN" -H '
 curl -s -X POST localhost:8081/upload_game_record -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"stage":3,"result":"win","score":1200}'
 ```
 
-→ `{"code":200,"data":{"record_id":"<32 位十六进制>","created_at_ms":1793380000000},"msg":""}`。请求体就是记录本身(任意 JSON 对象,≤16 KiB),归属玩家取自 token;MySQL 写入是异步的(`RANK_SYNC_INTERVAL` 一轮)。按玩家查询:`SELECT * FROM player_game_record WHERE user_id = ? ORDER BY created_at_ms`。
+→ `{"code":200,"data":{"record_id":"<32 位十六进制>","created_at_ms":1793380000000},"msg":""}`。请求体就是记录本身(任意 JSON 对象,≤16 KiB),归属玩家取自 token;MySQL 写入是异步的(`RANK_SYNC_INTERVAL` 一轮)。这里的记录不会出现在下面的历史查询里。
+
+### POST /game_records(需要 token)
+
+```bash
+curl -s -X POST localhost:8081/game_records -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"client_run_id":"m5v8v8q0-1","finished_at_ms":1793380000000,"mode":"ranked","outcome":"stopped","stage":12,"stage_name":"大乘 - 圆满","total_cultivation":"864000"}'
+```
+
+→ `{"code":200,"data":{"record_id":"<32 位十六进制>","created_at_ms":1793380000000,"duplicate":false},"msg":""}`。一局结束时上报一条摘要,进入账号历史(每账号保留最近 100 局),可立即查询。同一 `client_run_id` 的相同摘要重试返回原 `record_id` 且 `duplicate:true`;摘要不同返回 409。字段规则见 [specs/006](specs/006-game-history/contracts/http-api.md) 与 `dto/game_history.go`。
+
+### GET /game_records(需要 token)
+
+```bash
+curl -s "localhost:8081/game_records?limit=20" -H "Authorization: Bearer $TOKEN"
+```
+
+→ `{"code":200,"data":{"records":[{"record_id":"…","client_run_id":"m5v8v8q0-1","created_at_ms":…,"finished_at_ms":…,"mode":"ranked","outcome":"stopped","stage":12,"stage_name":"大乘 - 圆满","total_cultivation":"864000"}],"next_cursor":"…","has_more":true},"msg":""}`。只查当前登录玩家,按服务端接收时间新→旧;`limit` 默认 20、最大 50,下一页把 `next_cursor` 作为 `cursor` 传回,最多翻到最近 100 局。只返回结构化摘要,旧版任意 JSON 记录不出现在这里。在线查询只读 Redis;Redis 数据丢失时可用 `REBUILD_GAME_HISTORY_FROM_DB=true` 启动,从 MySQL 回填。
 
 ### POST /upload_achievement(需要 token)
 

@@ -41,7 +41,9 @@ CREATE TABLE IF NOT EXISTS player_profile (
   UNIQUE KEY uk_appid_openid (appid, openid)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
--- 游戏记录(一人多条,只追加)
+-- 游戏记录(一人多条,只追加)。client_run_id 仅结构化历史摘要(specs/006)非空:
+-- (user_id, client_run_id) 唯一用于保留窗口内幂等,历史摘要每账号只保留最近 100 条(后台修剪)。
+-- 已有的旧表由服务端启动时自动 ALTER 补齐该列与索引(sync/game_record_mysql_sync.go)。
 CREATE TABLE IF NOT EXISTS player_game_record (
   id            BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   record_id     CHAR(32)        NOT NULL,
@@ -49,9 +51,12 @@ CREATE TABLE IF NOT EXISTS player_game_record (
   data          JSON            NOT NULL,
   created_at_ms BIGINT          NOT NULL,
   client_ip     VARCHAR(45)     NOT NULL DEFAULT '',
+  client_run_id VARCHAR(96)     NULL,
   PRIMARY KEY (id),
   UNIQUE KEY uk_record_id (record_id),
-  KEY idx_user_created (user_id, created_at_ms)
+  KEY idx_user_created (user_id, created_at_ms),
+  UNIQUE KEY uk_user_client_run (user_id, client_run_id),
+  KEY idx_user_history_order (user_id, created_at_ms, record_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 -- 成就(每人每项一行,保留首次解锁)

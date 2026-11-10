@@ -107,6 +107,19 @@ func insertRows(ctx context.Context, db *sql.DB, name, query string, n int,
 		return 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	dropped, err := execRows(ctx, tx, name, query, n, args, logFields)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return dropped, nil
+}
+
+// execRows 在已开启的事务中对每条数据执行 query;单条内容非法只丢弃该条(见 poisonRecordErrors)。
+func execRows(ctx context.Context, tx *sql.Tx, name, query string, n int,
+	args func(i int) []any, logFields func(i int) []zap.Field) (int, error) {
 	stmt, err := tx.PrepareContext(ctx, query)
 	if err != nil {
 		return 0, err
@@ -126,9 +139,6 @@ func insertRows(ctx context.Context, db *sql.DB, name, query string, n int,
 		default:
 			return 0, err
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
 	}
 	return dropped, nil
 }

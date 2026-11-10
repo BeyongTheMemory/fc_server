@@ -81,7 +81,8 @@ func Init(cfg *config.Config) *App {
 	)
 
 	gameRecordQueue := repository_impl.NewGameRecordRedisQueue(redisClient, cfg.GameRecordQueueMax)
-	recordimpl.Init(gameRecordQueue)
+	gameHistoryStorage := repository_impl.NewGameHistoryRedisStorage(redisClient, cfg.GameRecordQueueMax)
+	recordimpl.Init(gameRecordQueue, gameHistoryStorage)
 	achievementStorage := repository_impl.NewAchievementRedisStorage(redisClient, cfg.GameRecordQueueMax)
 	achievementimpl.Init(achievementStorage)
 
@@ -90,7 +91,7 @@ func Init(cfg *config.Config) *App {
 		panic("Failed to init MySQL syncer: " + err.Error())
 	}
 	playerSyncer := ranksync.NewPlayerSyncer(syncer.DB(), playerStorage, cfg.RankSyncInterval)
-	gameRecordSyncer := ranksync.NewGameRecordSyncer(syncer.DB(), gameRecordQueue, cfg.RankSyncInterval)
+	gameRecordSyncer := ranksync.NewGameRecordSyncer(syncer.DB(), gameRecordQueue, gameHistoryStorage, cfg.RankSyncInterval)
 	achievementSyncer := ranksync.NewAchievementSyncer(syncer.DB(), achievementStorage, cfg.RankSyncInterval)
 
 	ensureCtx, cancelEnsure := context.WithTimeout(context.Background(), 10*time.Second)
@@ -113,6 +114,13 @@ func Init(cfg *config.Config) *App {
 			panic("Failed to rebuild player profiles from MySQL: " + err.Error())
 		}
 		util.Logger().Info("player profiles rebuilt from MySQL", zap.Int("players", count))
+	}
+	if cfg.RebuildGameHistoryFromDB {
+		count, err := gameRecordSyncer.RebuildHistoryFromDB(context.Background())
+		if err != nil {
+			panic("Failed to rebuild game history from MySQL: " + err.Error())
+		}
+		util.Logger().Info("game history rebuilt from MySQL", zap.Int("players", count))
 	}
 	syncer.Start()
 	playerSyncer.Start()

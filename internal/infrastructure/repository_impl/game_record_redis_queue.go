@@ -28,6 +28,7 @@ type queuedGameRecord struct {
 	CreatedAtMs int64           `json:"created_at_ms"`
 	ClientIP    string          `json:"client_ip,omitempty"`
 	Data        json.RawMessage `json:"data"`
+	ClientRunID string          `json:"client_run_id,omitempty"` // 结构化历史摘要(specs/006);旧版记录为空
 }
 
 type GameRecordRedisQueue struct {
@@ -75,7 +76,7 @@ func (q *GameRecordRedisQueue) Peek(ctx context.Context, n int64) (records []*en
 			malformed++
 			continue
 		}
-		records = append(records, &entity.GameRecord{ID: r.ID, UserID: r.UserID, Data: r.Data, CreatedAtMs: r.CreatedAtMs, ClientIP: r.ClientIP})
+		records = append(records, &entity.GameRecord{ID: r.ID, UserID: r.UserID, Data: r.Data, CreatedAtMs: r.CreatedAtMs, ClientIP: r.ClientIP, ClientRunID: r.ClientRunID})
 	}
 	return records, len(raw), malformed, nil
 }

@@ -96,6 +96,56 @@ func (q *fakeRecordQueue) Append(_ context.Context, r *recordentity.GameRecord) 
 	return nil
 }
 
+// fakeHistoryStore 按 GameHistoryStore 语义的内存实现:同对局 ID 相同摘要幂等、不同摘要冲突,
+// List 按保存逆序(新→旧)返回。
+type fakeHistoryStore struct {
+	saved []*recordentity.GameHistoryRecord
+	err   error
+}
+
+func (f *fakeHistoryStore) Save(_ context.Context, r *recordentity.GameHistoryRecord) (*recordentity.GameHistoryRecord, bool, error) {
+	if f.err != nil {
+		return nil, false, f.err
+	}
+	for _, cur := range f.saved {
+		if cur.UserID == r.UserID && cur.Summary.ClientRunID == r.Summary.ClientRunID {
+			if cur.Summary == r.Summary {
+				return cur, true, nil
+			}
+			return nil, false, recordrepo.ErrHistoryConflict
+		}
+	}
+	f.saved = append(f.saved, r)
+	return r, false, nil
+}
+
+func (f *fakeHistoryStore) List(_ context.Context, userID string, cursor *recordentity.HistoryCursor, limit int) ([]*recordentity.GameHistoryRecord, bool, error) {
+	if f.err != nil {
+		return nil, false, f.err
+	}
+	out := []*recordentity.GameHistoryRecord{}
+	hasMore := false
+	passed := cursor == nil
+	for i := len(f.saved) - 1; i >= 0; i-- {
+		r := f.saved[i]
+		if r.UserID != userID {
+			continue
+		}
+		if !passed {
+			if r.ID == cursor.RecordID {
+				passed = true
+			}
+			continue
+		}
+		if len(out) >= limit {
+			hasMore = true
+			break
+		}
+		out = append(out, r)
+	}
+	return out, hasMore, nil
+}
+
 type fakeAchievements struct {
 	data map[string]*achievemententity.Achievement
 	err  error
@@ -122,6 +172,7 @@ type harness struct {
 	friends  *persontest.Friends
 	rank     *fakeRankStorage
 	records  *fakeRecordQueue
+	history  *fakeHistoryStore
 	achieved *fakeAchievements
 	runs     *runtest.Runs
 	logs     *observer.ObservedLogs
@@ -141,6 +192,7 @@ func setup(t *testing.T, cfg *config.Config) *harness {
 		friends:  persontest.NewFriends(),
 		rank:     &fakeRankStorage{},
 		records:  &fakeRecordQueue{},
+		history:  &fakeHistoryStore{},
 		achieved: &fakeAchievements{data: map[string]*achievemententity.Achievement{}},
 		runs:     runtest.NewRuns(),
 		logs:     logs,
@@ -153,7 +205,7 @@ func setup(t *testing.T, cfg *config.Config) *harness {
 		FriendTTL: time.Hour, MaxFriends: 100,
 	})
 	impl.Init(h.rank, 100, 10)
-	recordimpl.Init(h.records)
+	recordimpl.Init(h.records, h.history)
 	achievementimpl.Init(h.achieved)
 	runimpl.Init(h.runs, runtest.NewLimiter(), runimpl.Options{TicketTTL: time.Hour, StartLimit: 100, StartWindow: time.Hour})
 	processor.Init(100_000, false)
@@ -370,6 +422,8 @@ func TestProtectedEndpointsRequireToken(t *testing.T) {
 		{http.MethodPatch, "/users/me/profile", `{"nickname":"x"}`},
 		{http.MethodPost, "/auth/logout", ""},
 		{http.MethodPost, "/upload_game_record", `{"stage":1}`},
+		{http.MethodPost, "/game_records", `{}`},
+		{http.MethodGet, "/game_records", ""},
 		{http.MethodPost, "/upload_achievement", `{"achievement_id":"a"}`},
 		{http.MethodPost, "/runs/start", ""},
 	}
@@ -779,13 +833,42 @@ func TestEndToEndWithRedis(t *testing.T) {
 		t.Errorf("achievement queue = %v", q)
 	}
 
-	recordimpl.Init(repository_impl.NewGameRecordRedisQueue(client, 100))
+	recordimpl.Init(repository_impl.NewGameRecordRedisQueue(client, 100), repository_impl.NewGameHistoryRedisStorage(client, 100))
 	w, env = h.do(t, http.MethodPost, "/upload_game_record", tok, `{"stage":3,"result":"win"}`)
 	assertEnvelope(t, w, env, http.StatusOK)
 	queued := client.LRange(ctx, "game_record:queue", 0, -1).Val()
 	if len(queued) != 1 || !strings.Contains(queued[0], `"user_id":"`+id+`"`) ||
 		!strings.Contains(queued[0], `"data":{"stage":3,"result":"win"}`) {
 		t.Errorf("queued records = %v", queued)
+	}
+
+	// 结构化历史摘要(specs/006):同一请求重试幂等,并能从 GET /game_records 查询到
+	summary := `{"client_run_id":"e2e-run-1","finished_at_ms":1793380000000,"mode":"ranked","outcome":"stopped","stage":12,"stage_name":"大乘 - 圆满","total_cultivation":"864000"}`
+	w, env = h.do(t, http.MethodPost, "/game_records", tok, summary)
+	assertEnvelope(t, w, env, http.StatusOK)
+	historyID := env["data"].(map[string]interface{})["record_id"].(string)
+	if env["data"].(map[string]interface{})["duplicate"] != false {
+		t.Errorf("first structured upload = %v", env["data"])
+	}
+	w, env = h.do(t, http.MethodPost, "/game_records", tok, summary)
+	assertEnvelope(t, w, env, http.StatusOK)
+	if d := env["data"].(map[string]interface{}); d["duplicate"] != true || d["record_id"] != historyID {
+		t.Errorf("retried structured upload = %v", d)
+	}
+	if n := client.LLen(ctx, "game_record:queue").Val(); n != 2 {
+		t.Errorf("queue after structured retry = %d, want 2 (legacy + structured)", n)
+	}
+	w, env = h.do(t, http.MethodGet, "/game_records", tok, "")
+	assertEnvelope(t, w, env, http.StatusOK)
+	listData := env["data"].(map[string]interface{})
+	history := listData["records"].([]interface{})
+	if len(history) != 1 || listData["has_more"] != false || listData["next_cursor"] != nil {
+		t.Fatalf("game_records = %v", listData)
+	}
+	got := history[0].(map[string]interface{})
+	if got["record_id"] != historyID || got["client_run_id"] != "e2e-run-1" || got["stage"].(float64) != 12 ||
+		got["total_cultivation"] != "864000" || got["stage_name"] != "大乘 - 圆满" {
+		t.Errorf("history record = %v", got)
 	}
 
 	w, env = h.do(t, http.MethodPost, "/auth/logout", tok, "")
@@ -868,6 +951,161 @@ func TestUploadGameRecordErrors(t *testing.T) {
 	if len(h.records.records) != 0 {
 		t.Error("nothing should be queued on errors")
 	}
+}
+
+const historySummaryBody = `{"client_run_id":"run-001","finished_at_ms":1793380000000,"mode":"ranked","outcome":"stopped","stage":12,"stage_name":"大乘 - 圆满","total_cultivation":"864000"}`
+
+func TestUploadGameHistorySummary(t *testing.T) {
+	h := setup(t, nil)
+	tok, id := h.login(t, "code-a")
+
+	w, env := h.do(t, http.MethodPost, "/game_records", tok, historySummaryBody)
+	assertEnvelope(t, w, env, http.StatusOK)
+	data := env["data"].(map[string]interface{})
+	recordID, _ := data["record_id"].(string)
+	if len(recordID) != 32 || data["duplicate"] != false {
+		t.Errorf("structured upload = %v", data)
+	}
+	if len(h.history.saved) != 1 || h.history.saved[0].UserID != id || h.history.saved[0].Summary.ClientRunID != "run-001" {
+		t.Fatalf("saved history = %+v", h.history.saved)
+	}
+	if len(h.records.records) != 0 {
+		t.Error("structured summary must not go through the legacy queue path")
+	}
+
+	// 相同摘要重试:幂等返回原记录
+	w, env = h.do(t, http.MethodPost, "/game_records", tok, historySummaryBody)
+	assertEnvelope(t, w, env, http.StatusOK)
+	if d := env["data"].(map[string]interface{}); d["duplicate"] != true || d["record_id"] != recordID {
+		t.Errorf("duplicate upload = %v", d)
+	}
+	if len(h.history.saved) != 1 {
+		t.Errorf("history after retry = %d records, want 1", len(h.history.saved))
+	}
+
+	// 同对局 ID 不同摘要:409 且原记录不变
+	conflict := strings.Replace(historySummaryBody, `"stage":12`, `"stage":13`, 1)
+	w, env = h.do(t, http.MethodPost, "/game_records", tok, conflict)
+	assertEnvelope(t, w, env, http.StatusConflict)
+	if len(h.history.saved) != 1 || h.history.saved[0].Summary.Stage != 12 {
+		t.Errorf("history after conflict = %+v", h.history.saved)
+	}
+
+	// 存储不可用:503
+	h.history.err = recordrepo.ErrQueueFull
+	w, env = h.do(t, http.MethodPost, "/game_records", tok,
+		strings.Replace(historySummaryBody, "run-001", "run-002", 1))
+	assertEnvelope(t, w, env, http.StatusServiceUnavailable)
+
+	// 请求体超限:413
+	big := strings.Replace(historySummaryBody, `"大乘 - 圆满"`, `"`+strings.Repeat("a", maxRequestBodyBytes)+`"`, 1)
+	w, env = h.do(t, http.MethodPost, "/game_records", tok, big)
+	assertEnvelope(t, w, env, http.StatusRequestEntityTooLarge)
+}
+
+// /upload_game_record 保持 003 语义:即使请求体长得像历史摘要,也只是一条任意 JSON 记录,不进入历史。
+func TestUploadGameRecordIgnoresHistoryShape(t *testing.T) {
+	h := setup(t, nil)
+	tok, _ := h.login(t, "code-a")
+	for i := 0; i < 2; i++ {
+		w, env := h.do(t, http.MethodPost, "/upload_game_record", tok, historySummaryBody)
+		assertEnvelope(t, w, env, http.StatusOK)
+		if _, ok := env["data"].(map[string]interface{})["duplicate"]; ok {
+			t.Errorf("legacy response must not carry duplicate: %v", env["data"])
+		}
+	}
+	if len(h.records.records) != 2 || len(h.history.saved) != 0 {
+		t.Errorf("legacy queue = %d, history = %d; want 2/0", len(h.records.records), len(h.history.saved))
+	}
+	if h.records.records[0].ClientRunID != "" {
+		t.Errorf("legacy record must not be tagged with client_run_id: %+v", h.records.records[0])
+	}
+}
+
+func TestUploadGameHistorySummaryValidation(t *testing.T) {
+	h := setup(t, nil)
+	tok, _ := h.login(t, "code-a")
+
+	for name, body := range map[string]string{
+		"null client_run_id": strings.Replace(historySummaryBody, `"run-001"`, `null`, 1),
+		"bad run id charset": strings.Replace(historySummaryBody, `"run-001"`, `"run_001"`, 1),
+		"missing mode":       strings.Replace(historySummaryBody, `"mode":"ranked",`, ``, 1),
+		"bad outcome":        strings.Replace(historySummaryBody, `"stopped"`, `"escaped"`, 1),
+		"zero stage":         strings.Replace(historySummaryBody, `"stage":12`, `"stage":0`, 1),
+		"float stage":        strings.Replace(historySummaryBody, `"stage":12`, `"stage":1.5`, 1),
+		"empty stage_name":   strings.Replace(historySummaryBody, `"大乘 - 圆满"`, `""`, 1),
+		"cultivation number": strings.Replace(historySummaryBody, `"864000"`, `864000`, 1),
+		"leading zero":       strings.Replace(historySummaryBody, `"864000"`, `"0864000"`, 1),
+		"scientific":         strings.Replace(historySummaryBody, `"864000"`, `"8.64e+5"`, 1),
+		"unknown field":      strings.Replace(historySummaryBody, `"stage":12`, `"seed":"abc","stage":12`, 1),
+	} {
+		w, env := h.do(t, http.MethodPost, "/game_records", tok, body)
+		if w.Code != http.StatusBadRequest || env["code"].(float64) != 400 {
+			t.Errorf("%s: status = %d, body = %v", name, w.Code, env)
+		}
+	}
+	if len(h.history.saved) != 0 || len(h.records.records) != 0 {
+		t.Error("nothing should be stored on validation errors")
+	}
+}
+
+func TestFetchGameRecords(t *testing.T) {
+	h := setup(t, nil)
+	tok, _ := h.login(t, "code-a")
+	tokB, _ := h.login(t, "code-b")
+
+	// 空历史:空数组而不是 null
+	w, env := h.do(t, http.MethodGet, "/game_records", tok, "")
+	assertEnvelope(t, w, env, http.StatusOK)
+	data := env["data"].(map[string]interface{})
+	if recs, ok := data["records"].([]interface{}); !ok || len(recs) != 0 || data["has_more"] != false || data["next_cursor"] != nil {
+		t.Fatalf("empty history = %v", data)
+	}
+
+	for i := 1; i <= 3; i++ {
+		body := strings.Replace(historySummaryBody, "run-001", fmt.Sprintf("run-%03d", i), 1)
+		w, env = h.do(t, http.MethodPost, "/game_records", tok, body)
+		assertEnvelope(t, w, env, http.StatusOK)
+	}
+	// 另一个账号的记录不能混入
+	w, env = h.do(t, http.MethodPost, "/game_records", tokB, strings.Replace(historySummaryBody, "run-001", "run-b", 1))
+	assertEnvelope(t, w, env, http.StatusOK)
+
+	// 第一页(新→旧)带游标,第二页收尾
+	w, env = h.do(t, http.MethodGet, "/game_records?limit=2", tok, "")
+	assertEnvelope(t, w, env, http.StatusOK)
+	data = env["data"].(map[string]interface{})
+	page1 := data["records"].([]interface{})
+	if len(page1) != 2 || data["has_more"] != true || data["next_cursor"] == nil {
+		t.Fatalf("page1 = %v", data)
+	}
+	if first := page1[0].(map[string]interface{}); first["client_run_id"] != "run-003" {
+		t.Errorf("page1 first = %v, want newest (run-003)", first)
+	}
+	cursor := data["next_cursor"].(string)
+	w, env = h.do(t, http.MethodGet, "/game_records?limit=2&cursor="+cursor, tok, "")
+	assertEnvelope(t, w, env, http.StatusOK)
+	data = env["data"].(map[string]interface{})
+	page2 := data["records"].([]interface{})
+	if len(page2) != 1 || data["has_more"] != false || data["next_cursor"] != nil {
+		t.Fatalf("page2 = %v", data)
+	}
+	if rec := page2[0].(map[string]interface{}); rec["client_run_id"] != "run-001" || rec["user_id"] != nil {
+		t.Errorf("page2 record = %v (must be oldest, without user_id)", rec)
+	}
+
+	// 参数非法:400;未登录:401;存储不可用:503
+	for _, path := range []string{"/game_records?limit=0", "/game_records?limit=51", "/game_records?limit=abc", "/game_records?cursor=%21%21"} {
+		if w, _ := h.do(t, http.MethodGet, path, tok, ""); w.Code != http.StatusBadRequest {
+			t.Errorf("%s: status = %d, want 400", path, w.Code)
+		}
+	}
+	if w, _ := h.do(t, http.MethodGet, "/game_records", "", ""); w.Code != http.StatusUnauthorized {
+		t.Errorf("unauthenticated status = %d, want 401", w.Code)
+	}
+	h.history.err = errors.New("redis down")
+	w, env = h.do(t, http.MethodGet, "/game_records", tok, "")
+	assertEnvelope(t, w, env, http.StatusServiceUnavailable)
 }
 
 func TestPanicIsLoggedAndReturns500(t *testing.T) {

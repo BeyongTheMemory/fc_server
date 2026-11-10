@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"time"
 
@@ -17,8 +18,8 @@ var (
 	_                         application.GameRecordApplication = (*GameRecordApplicationImpl)(nil)
 )
 
-func Init(queue repository.GameRecordQueue) {
-	gameRecordApplicationImpl = New(queue)
+func Init(queue repository.GameRecordQueue, history repository.GameHistoryStore) {
+	gameRecordApplicationImpl = New(queue, history)
 }
 
 func GetGameRecordApplicationImpl() application.GameRecordApplication {
@@ -29,12 +30,13 @@ func GetGameRecordApplicationImpl() application.GameRecordApplication {
 }
 
 type GameRecordApplicationImpl struct {
-	queue repository.GameRecordQueue
-	now   func() time.Time
+	queue   repository.GameRecordQueue
+	history repository.GameHistoryStore
+	now     func() time.Time
 }
 
-func New(queue repository.GameRecordQueue) *GameRecordApplicationImpl {
-	return &GameRecordApplicationImpl{queue: queue, now: time.Now}
+func New(queue repository.GameRecordQueue, history repository.GameHistoryStore) *GameRecordApplicationImpl {
+	return &GameRecordApplicationImpl{queue: queue, history: history, now: time.Now}
 }
 
 func (a *GameRecordApplicationImpl) Append(ctx context.Context, userID string, data []byte, clientIP string) (*entity.GameRecord, error) {
@@ -53,6 +55,36 @@ func (a *GameRecordApplicationImpl) Append(ctx context.Context, userID string, d
 		return nil, fmt.Errorf("%w: %w", application.ErrUnavailable, err)
 	}
 	return record, nil
+}
+
+func (a *GameRecordApplicationImpl) AppendHistory(ctx context.Context, userID string, summary entity.GameHistorySummary, clientIP string) (*entity.GameHistoryRecord, bool, error) {
+	id, err := newRecordID()
+	if err != nil {
+		return nil, false, fmt.Errorf("generate record id: %w", err)
+	}
+	record := &entity.GameHistoryRecord{
+		ID:          id,
+		UserID:      userID,
+		Summary:     summary,
+		CreatedAtMs: a.now().UnixMilli(),
+		ClientIP:    clientIP,
+	}
+	saved, duplicate, err := a.history.Save(ctx, record)
+	switch {
+	case errors.Is(err, repository.ErrHistoryConflict):
+		return nil, false, fmt.Errorf("%w: %s", application.ErrHistoryConflict, summary.ClientRunID)
+	case err != nil:
+		return nil, false, fmt.Errorf("%w: %w", application.ErrUnavailable, err)
+	}
+	return saved, duplicate, nil
+}
+
+func (a *GameRecordApplicationImpl) ListHistory(ctx context.Context, userID string, cursor *entity.HistoryCursor, limit int) ([]*entity.GameHistoryRecord, bool, error) {
+	records, hasMore, err := a.history.List(ctx, userID, cursor, limit)
+	if err != nil {
+		return nil, false, fmt.Errorf("%w: %w", application.ErrUnavailable, err)
+	}
+	return records, hasMore, nil
 }
 
 func newRecordID() (string, error) {

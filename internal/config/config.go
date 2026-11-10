@@ -40,6 +40,8 @@ type Config struct {
 	RebuildPlayerFromDB bool
 	GameRecordQueueMax  int // 游戏记录、成就各自在 Redis 中等待写入 MySQL 的最大积压条数
 
+	RebuildGameHistoryFromDB bool // 启动时从 MySQL 回填每账号最近 100 条历史摘要(specs/006 恢复路径)
+
 	MaxStage          int64 // 上报关卡数上限;修为不设数值上限(以十进制字符串传输与存储)
 	RegionMinPlayers  int   // 城市榜至少需要的人数,不足时地榜显示省份榜
 	LeaderboardHidden bool  // 为 true 时 fetch_rank 返回 hidden=true,前端隐藏整个排行榜
@@ -76,6 +78,7 @@ func Load() *Config {
 	c.LoginRateLimit = c.strictInt("LOGIN_RATE_LIMIT", 20)
 	c.LoginRateWindow = c.strictDuration("LOGIN_RATE_WINDOW", time.Minute)
 	c.RebuildPlayerFromDB = c.strictBool("REBUILD_PLAYER_FROM_DB", false)
+	c.RebuildGameHistoryFromDB = c.strictBool("REBUILD_GAME_HISTORY_FROM_DB", false)
 	c.GameRecordQueueMax = c.strictInt("GAME_RECORD_QUEUE_MAX", 100_000)
 	c.MaxStage = int64(c.strictInt("MAX_STAGE", 100_000))
 	c.RegionMinPlayers = c.strictInt("REGION_MIN_PLAYERS", 10)

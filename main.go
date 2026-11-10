@@ -266,6 +266,39 @@ func newRouter(cfg *config.Config) *gin.Engine {
 		handleSuccess(c, resp)
 	})
 
+	// POST /game_records:保存一局结构化历史摘要(specs/006,dto/game_history.go),每账号保留最近 100 局;
+	// 同对局 ID 相同摘要幂等返回原记录(duplicate=true),不同摘要 409。
+	// GET /game_records:游标分页查询当前玩家的历史摘要。归属只取自 token;在线读写只走 Redis,
+	// MySQL player_game_record 由后台任务异步持久化。
+	r.POST("/game_records", requireAuth, func(c *gin.Context) {
+		id, ok := identity(c)
+		if !ok {
+			return
+		}
+		body, ok := readBody(c)
+		if !ok {
+			return
+		}
+		resp, err := processor.UploadGameHistory(c.Request.Context(), id.UserID, c.ClientIP(), body)
+		if err != nil {
+			handleError(c, err)
+			return
+		}
+		handleSuccess(c, resp)
+	})
+	r.GET("/game_records", middleware.NoStore(), requireAuth, func(c *gin.Context) {
+		id, ok := identity(c)
+		if !ok {
+			return
+		}
+		resp, err := processor.FetchGameRecords(c.Request.Context(), id.UserID, c.Query("limit"), c.Query("cursor"))
+		if err != nil {
+			handleError(c, err)
+			return
+		}
+		handleSuccess(c, resp)
+	})
+
 	// POST /upload_achievement:记录一项成就的首次解锁,结构化请求见 dto.UploadAchievementRequest。
 	// 先写 Redis(判重与待持久化队列),后台任务异步写入 MySQL player_achievement。
 	r.POST("/upload_achievement", requireAuth, func(c *gin.Context) {

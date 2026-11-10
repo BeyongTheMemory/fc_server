@@ -26,7 +26,7 @@ func ErrorStatus(err error) (int, string) {
 		return http.StatusBadRequest, "friend data does not belong to current player"
 	case errors.Is(err, runapp.ErrRunNotFound), errors.Is(err, runapp.ErrRunTooFast):
 		return http.StatusBadRequest, err.Error()
-	case errors.Is(err, runapp.ErrRunConflict):
+	case errors.Is(err, runapp.ErrRunConflict), errors.Is(err, recordapp.ErrHistoryConflict):
 		return http.StatusConflict, err.Error()
 	case errors.Is(err, runapp.ErrTooManyRuns):
 		return http.StatusTooManyRequests, "too many runs started, retry later"

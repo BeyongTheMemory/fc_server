@@ -8,4 +8,5 @@ type GameRecord struct {
 	Data        []byte
 	CreatedAtMs int64  // 服务端接收时间,Unix 毫秒
 	ClientIP    string // 上报请求的来源 IP
+	ClientRunID string // 结构化历史摘要的客户端对局 ID(specs/006);旧版任意 JSON 记录为空
 }
