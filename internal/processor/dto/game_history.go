@@ -42,12 +42,13 @@ const (
 	maxStageNameChars   = 128
 	historyDefaultLimit = 20
 	historyMaxLimit     = 50
+	// maxJSONSafeInteger JavaScript Number.MAX_SAFE_INTEGER
+	maxJSONSafeInteger = 9_007_199_254_740_991
 )
 
 var (
-	clientRunIDPattern          = regexp.MustCompile(`^[A-Za-z0-9-]{1,96}$`)
-	canonicalCultivationPattern = regexp.MustCompile(`^(0|[1-9][0-9]*)$`)
-	historyRecordIDPattern      = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	clientRunIDPattern     = regexp.MustCompile(`^[A-Za-z0-9-]{1,96}$`)
+	historyRecordIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 )
 
 type gameHistoryUploadRequest struct {
@@ -119,8 +120,7 @@ func ParseGameHistoryUpload(body []byte) (entity.GameHistorySummary, error) {
 	}, nil
 }
 
-// parseCanonicalCultivation 历史摘要只接受规范十进制整数字符串(不同于 /upload_score 的兼容解析):
-// 大数成绩改造后客户端持有精确值,不再需要科学计数法或 JSON 整数兼容。
+// parseCanonicalCultivation 历史摘要与 /upload_score 一样只接受规范十进制整数字符串(vo.ParseCultivation)。
 func parseCanonicalCultivation(raw json.RawMessage) (string, error) {
 	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 || string(raw) == "null" {
@@ -130,13 +130,11 @@ func parseCanonicalCultivation(raw json.RawMessage) (string, error) {
 	if err := json.Unmarshal(raw, &s); err != nil {
 		return "", errors.New("total_cultivation must be a decimal integer string")
 	}
-	if !canonicalCultivationPattern.MatchString(s) {
-		return "", errors.New("total_cultivation must be a canonical non-negative decimal integer string (no sign, leading zeros, fractions or exponents)")
+	c, err := vo.ParseCultivation(s)
+	if err != nil {
+		return "", fmt.Errorf("total_cultivation %s", err.Error())
 	}
-	if len(s) > vo.MaxCultivationDigits {
-		return "", fmt.Errorf("total_cultivation exceeds %d digits", vo.MaxCultivationDigits)
-	}
-	return s, nil
+	return string(c), nil
 }
 
 // GET /game_records 查询当前账号的历史摘要(需要 token;归属只取自 token,不接受 user_id 参数)。

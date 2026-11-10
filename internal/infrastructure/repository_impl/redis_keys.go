@@ -12,7 +12,7 @@ import (
 // Redis key 方案(排行榜):
 //
 //	全国榜(天榜): lb:global / lb:w:{YYYY-Www}:global / lb:m:{YYYY-MM}:global
-//	地区榜(总):   lb:prov:{省} / lb:city:{省}|{市} / lb:dist:{省}|{市}|{区}
+//	地区榜(总):   lb:prov:{省} / lb:city:{省}|{市}
 //	周榜:         lb:w:{YYYY-Www}:prov:{省} ...(ISO 周,周一起,Asia/Shanghai)
 //	月榜:         lb:m:{YYYY-MM}:prov:{省} ...(自然月)
 //	元数据:       lb:user:{id}(总)/ lb:wuser:{id}(周)/ lb:muser:{id}(月)
@@ -22,8 +22,8 @@ import (
 // Redis 对同分成员按字节序排列,ZREVRANGE / ZREVRANK 因此按成绩降序。
 // 这样三项成绩的取值不受 float64 精度限制,也不需要把它们压进一个数字。
 //
-// 市级 key 需要省+市齐全,区级需要省+市+区齐全;路径不全的层级不参与榜单。
-// 分隔符 `|` 由 processor 层校验保证不出现在地区字段中。
+// 市级 key 需要省+市齐全;路径不全的层级不参与榜单。
+// 地区来自服务端逆地址解析(specs/004),解析结果中含分隔符 `|` 的地区会被拒绝。
 // 窗口 key 每次写入时 EXPIRE,旧窗口停止写入后自动过期(FR-013)。
 const (
 	baseAll       = "lb:"
@@ -36,12 +36,12 @@ const (
 )
 
 // 成员编码:关卡(10 位)+ 最后一关修为 + 修为总数 + 反转的达成时间(10 位)+ ":" + user_id。
-// 修为位数不定,编码为"3 位位数 + 数字":位数多的数值更大,位数相同时数字按字典序比较,
+// 修为位数不定,编码为"4 位位数 + 数字":位数多的数值更大,位数相同时数字按字典序比较,
 // 因此整个成员串按字节序比较即按排名规则比较,且各字段可以依次解析。
 // 达成时间取 maxEncodedTime - t,越早越大,降序时同成绩先达成者在前。
 const (
 	stageWidth     = 10
-	digitsWidth    = 3
+	digitsWidth    = 4
 	timeWidth      = 10
 	maxEncodedTime = 9_999_999_999
 
@@ -143,13 +143,6 @@ func cityKeyIn(base, province, city string) string {
 		return ""
 	}
 	return base + "city:" + province + pathSep + city
-}
-
-func distKeyIn(base, province, city, district string) string {
-	if province == "" || city == "" || district == "" {
-		return ""
-	}
-	return base + "dist:" + province + pathSep + city + pathSep + district
 }
 
 func userKey(userId string) string  { return keyPrefixUser + userId }

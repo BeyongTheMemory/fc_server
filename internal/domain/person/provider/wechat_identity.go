@@ -6,13 +6,14 @@ import (
 	"fmt"
 )
 
-// 微信身份兑换的错误分类,HTTP 层据此映射状态码(specs/002 plan §5 错误行为)。
+// 上游(微信、地图服务)错误分类,HTTP 层据此映射状态码(specs/002 plan §5 错误行为)。
+// ErrUpstreamTimeout / ErrUpstream 由微信与地图服务共用,具体来源见包装它们的错误。
 var (
 	ErrInvalidCode     = errors.New("wechat login code invalid or used")    // 40029/40163 → 401
 	ErrRiskBlocked     = errors.New("wechat login blocked by risk control") // 40226 → 403
 	ErrRateLimited     = errors.New("wechat api rate limited")              // 45011 → 429
-	ErrUpstreamTimeout = errors.New("wechat api timeout")                   // → 504
-	ErrUpstream        = errors.New("wechat api failure")                   // → 502
+	ErrUpstreamTimeout = errors.New("upstream api timeout")                 // → 504
+	ErrUpstream        = errors.New("upstream api failure")                 // → 502
 	// ErrInvalidEncryptedData 开放数据解密失败或不属于本小游戏(session_key 不匹配、数据被篡改)→ 400
 	ErrInvalidEncryptedData = errors.New("wechat encrypted data invalid")
 )

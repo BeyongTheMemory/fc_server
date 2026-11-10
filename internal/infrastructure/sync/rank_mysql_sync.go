@@ -19,25 +19,25 @@ import (
 	"go.uber.org/zap"
 )
 
-// 修为可超过任何整数类型,以十进制字符串保存;score_key 是三项成绩的有序编码
-// (与 Redis 成员前缀相同,见 repository_impl.ScoreKey),按字节比较即按成绩比较。
+// 修为可超过任何整数类型,以十进制字符串保存(最多 vo.MaxCultivationDigitsLimit=4096 位);
+// score_key 是三项成绩的有序编码(与 Redis 成员前缀相同,见 repository_impl.ScoreKey),
+// 按字节比较即按成绩比较,最长 10+2*(4+4096)=8210 字节。MySQL 只做备份与恢复,不在线排序,
+// 因此不为 score_key 建索引(也超出 InnoDB 3072 字节的索引上限)。
 const createTableDDL = `
 CREATE TABLE IF NOT EXISTS user_best_score (
   user_id           VARCHAR(64)  NOT NULL,
   user_name         VARCHAR(64)  NOT NULL DEFAULT '',
   stage             BIGINT       NOT NULL,
-  stage_cultivation VARCHAR(320) CHARACTER SET ascii NOT NULL,
-  total_cultivation VARCHAR(320) CHARACTER SET ascii NOT NULL,
-  score_key         VARCHAR(700) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  stage_cultivation VARCHAR(4096) CHARACTER SET ascii NOT NULL,
+  total_cultivation VARCHAR(4096) CHARACTER SET ascii NOT NULL,
+  score_key         VARCHAR(8210) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   achieved_at       BIGINT       NOT NULL,
   client_ip         VARCHAR(45)  NOT NULL DEFAULT '',
   province          VARCHAR(64)  NOT NULL DEFAULT '',
   city              VARCHAR(64)  NOT NULL DEFAULT '',
-  district          VARCHAR(64)  NOT NULL DEFAULT '',
   updated_at        TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP
                                  ON UPDATE CURRENT_TIMESTAMP,
-  PRIMARY KEY (user_id),
-  KEY idx_region_score (province, city, district, score_key)
+  PRIMARY KEY (user_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
 
 // upsertSQL 只接受更好的成绩,乱序批次不会回退成绩与其元数据(data-model.md)。
@@ -45,8 +45,8 @@ CREATE TABLE IF NOT EXISTS user_best_score (
 const upsertSQL = `
 INSERT INTO user_best_score
   (user_id, user_name, stage, stage_cultivation, total_cultivation, score_key,
-   achieved_at, client_ip, province, city, district)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+   achieved_at, client_ip, province, city)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON DUPLICATE KEY UPDATE
   user_name         = IF(VALUES(score_key) >= score_key, VALUES(user_name), user_name),
   stage             = IF(VALUES(score_key) >  score_key, VALUES(stage), stage),
@@ -56,7 +56,6 @@ ON DUPLICATE KEY UPDATE
   client_ip         = IF(VALUES(score_key) >  score_key, VALUES(client_ip), client_ip),
   province          = IF(VALUES(score_key) >= score_key, VALUES(province), province),
   city              = IF(VALUES(score_key) >= score_key, VALUES(city), city),
-  district          = IF(VALUES(score_key) >= score_key, VALUES(district), district),
   score_key         = GREATEST(score_key, VALUES(score_key))`
 
 const popBatchSize = 128
@@ -241,7 +240,7 @@ func (s *Syncer) upsertBatch(ctx context.Context, ids []string) error {
 		if _, err := stmt.ExecContext(ctx,
 			ub.UserId, ub.UserName, ub.Score.Stage, ub.Score.StageCultivation.String(), ub.Score.TotalCultivation.String(),
 			repository_impl.ScoreKey(ub.Score), ub.AchievedAt, ub.ClientIP,
-			ub.Province, ub.City, ub.District); err != nil {
+			ub.Province, ub.City); err != nil {
 			return err
 		}
 	}
@@ -258,7 +257,7 @@ func (s *Syncer) RebuildFromDB(ctx context.Context) (int, error) {
 	}
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT user_id, user_name, stage, stage_cultivation, total_cultivation, achieved_at,
-  client_ip, province, city, district FROM user_best_score`)
+  client_ip, province, city FROM user_best_score`)
 	if err != nil {
 		return 0, fmt.Errorf("query user_best_score: %w", err)
 	}
@@ -268,7 +267,7 @@ func (s *Syncer) RebuildFromDB(ctx context.Context) (int, error) {
 		ub := &repository_impl.UserBest{}
 		var last, total string
 		if err := rows.Scan(&ub.UserId, &ub.UserName, &ub.Score.Stage, &last,
-			&total, &ub.AchievedAt, &ub.ClientIP, &ub.Province, &ub.City, &ub.District); err != nil {
+			&total, &ub.AchievedAt, &ub.ClientIP, &ub.Province, &ub.City); err != nil {
 			return count, err
 		}
 		if ub.Score.StageCultivation, err = vo.ParseCultivation(last); err != nil {

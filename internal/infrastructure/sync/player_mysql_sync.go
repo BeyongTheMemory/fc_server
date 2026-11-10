@@ -28,6 +28,9 @@ CREATE TABLE IF NOT EXISTS player_profile (
   last_login_at BIGINT        NOT NULL,
   updated_at    BIGINT        NOT NULL,
   revision      BIGINT        NOT NULL,
+  province      VARCHAR(64)   NOT NULL DEFAULT '',
+  city          VARCHAR(64)   NOT NULL DEFAULT '',
+  location_at   BIGINT        NOT NULL DEFAULT 0,
   synced_at     TIMESTAMP     NOT NULL DEFAULT CURRENT_TIMESTAMP
                               ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (user_id),
@@ -38,13 +41,17 @@ CREATE TABLE IF NOT EXISTS player_profile (
 // 前面各列的 IF 比较的仍是旧 revision。
 const upsertPlayerSQL = `
 INSERT INTO player_profile
-  (user_id, appid, openid, nickname, avatar_url, created_at, last_login_at, updated_at, revision)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  (user_id, appid, openid, nickname, avatar_url, created_at, last_login_at, updated_at, revision,
+   province, city, location_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON DUPLICATE KEY UPDATE
   nickname      = IF(VALUES(revision) > revision, VALUES(nickname), nickname),
   avatar_url    = IF(VALUES(revision) > revision, VALUES(avatar_url), avatar_url),
   last_login_at = IF(VALUES(revision) > revision, VALUES(last_login_at), last_login_at),
   updated_at    = IF(VALUES(revision) > revision, VALUES(updated_at), updated_at),
+  province      = IF(VALUES(revision) > revision, VALUES(province), province),
+  city          = IF(VALUES(revision) > revision, VALUES(city), city),
+  location_at   = IF(VALUES(revision) > revision, VALUES(location_at), location_at),
   revision      = GREATEST(revision, VALUES(revision))`
 
 const playerScanBatch = 128
@@ -199,7 +206,8 @@ func (s *PlayerSyncer) upsertPlayers(ctx context.Context, players []*entity.Pers
 	for _, p := range players {
 		if _, err := stmt.ExecContext(ctx,
 			p.ID, p.AppID, p.OpenID, p.Profile.Nickname, p.Profile.AvatarURL,
-			p.CreatedTime, p.LastLoginTime, p.UpdatedTime, p.Revision); err != nil {
+			p.CreatedTime, p.LastLoginTime, p.UpdatedTime, p.Revision,
+			p.Location.Province, p.Location.City, p.LocationResolvedAt); err != nil {
 			return err
 		}
 	}
@@ -216,7 +224,7 @@ func (s *PlayerSyncer) RebuildFromDB(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT user_id, appid, openid, nickname, avatar_url,
-  created_at, last_login_at, updated_at, revision FROM player_profile`)
+  created_at, last_login_at, updated_at, revision, province, city, location_at FROM player_profile`)
 	if err != nil {
 		return 0, fmt.Errorf("query player_profile: %w", err)
 	}
@@ -226,7 +234,8 @@ func (s *PlayerSyncer) RebuildFromDB(ctx context.Context) (int, error) {
 		p := &entity.Person{}
 		var profile vo.Profile
 		if err := rows.Scan(&p.ID, &p.AppID, &p.OpenID, &profile.Nickname, &profile.AvatarURL,
-			&p.CreatedTime, &p.LastLoginTime, &p.UpdatedTime, &p.Revision); err != nil {
+			&p.CreatedTime, &p.LastLoginTime, &p.UpdatedTime, &p.Revision,
+			&p.Location.Province, &p.Location.City, &p.LocationResolvedAt); err != nil {
 			return count, err
 		}
 		p.Profile = profile

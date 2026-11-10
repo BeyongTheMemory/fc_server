@@ -42,13 +42,25 @@ type Config struct {
 
 	RebuildGameHistoryFromDB bool // 启动时从 MySQL 回填每账号最近 100 条历史摘要(specs/006 恢复路径)
 
-	MaxStage          int64 // 上报关卡数上限;修为不设数值上限(以十进制字符串传输与存储)
-	RegionMinPlayers  int   // 城市榜至少需要的人数,不足时地榜显示省份榜
-	LeaderboardHidden bool  // 为 true 时 fetch_rank 返回 hidden=true,前端隐藏整个排行榜
+	MaxStage             int64 // 上报关卡数上限
+	MaxCultivationDigits int   // 修为十进制位数上限(specs/004),默认 1024,范围 16~4096
+	RegionMinPlayers     int   // 城市榜至少需要的人数,不足时地榜显示省份榜
+	LeaderboardHidden    bool  // 为 true 时 fetch_rank 返回 hidden=true,前端隐藏整个排行榜
 
 	RunTicketTTL       time.Duration // 对局票有效期
 	RunStartLimit      int           // 每个玩家每小时最多开局次数
 	MinSecondsPerStage int           // 每关最短耗时(秒),0 表示不校验
+
+	// 地区榜逆地址解析(specs/004,腾讯位置服务)。LocationAPIKey 为空时解析接口返回 503,
+	// 其余功能不受影响;LocationAPISK 可选,配置后请求附加签名。
+	LocationAPIKey          string
+	LocationAPISK           string
+	LocationHTTPTimeout     time.Duration
+	LocationResolveLimit    int           // 每个玩家在一个窗口内允许的解析次数
+	LocationResolveWindow   time.Duration // 解析限流窗口
+	LocationQPS             int           // 全局每秒最多调用地图服务次数(对应供应商并发配额)
+	LocationDailyLimit      int           // 全局每日最多调用地图服务次数(对应供应商日配额,北京时间)
+	LocationRefreshInterval time.Duration // 已保存地区的有效期,期内重复解析不调用地图服务;0 表示每次都解析
 
 	LogDir           string // 日志目录(相对启动时的工作目录),按 info/warn/error 分文件;显式设为空串则只输出到 stderr
 	LogConsole       bool   // 是否同时输出到 stderr
@@ -81,6 +93,15 @@ func Load() *Config {
 	c.RebuildGameHistoryFromDB = c.strictBool("REBUILD_GAME_HISTORY_FROM_DB", false)
 	c.GameRecordQueueMax = c.strictInt("GAME_RECORD_QUEUE_MAX", 100_000)
 	c.MaxStage = int64(c.strictInt("MAX_STAGE", 100_000))
+	c.MaxCultivationDigits = c.strictInt("MAX_CULTIVATION_DIGITS", 1024)
+	c.LocationAPIKey = strings.TrimSpace(os.Getenv("LOCATION_API_KEY"))
+	c.LocationAPISK = strings.TrimSpace(os.Getenv("LOCATION_API_SK"))
+	c.LocationHTTPTimeout = c.strictDuration("LOCATION_HTTP_TIMEOUT", 3*time.Second)
+	c.LocationResolveLimit = c.strictInt("LOCATION_RESOLVE_LIMIT", 5)
+	c.LocationResolveWindow = c.strictDuration("LOCATION_RESOLVE_WINDOW", 24*time.Hour)
+	c.LocationQPS = c.strictInt("LOCATION_QPS", 5)
+	c.LocationDailyLimit = c.strictInt("LOCATION_DAILY_LIMIT", 6000)
+	c.LocationRefreshInterval = c.strictDuration("LOCATION_REFRESH_INTERVAL", 24*time.Hour)
 	c.RegionMinPlayers = c.strictInt("REGION_MIN_PLAYERS", 10)
 	c.LeaderboardHidden = c.strictBool("LEADERBOARD_HIDDEN", false)
 	c.RunTicketTTL = c.strictDuration("RUN_TICKET_TTL", 30*24*time.Hour)
@@ -116,6 +137,28 @@ func (c *Config) Validate() error {
 	// 关卡数受排行榜编码约束(≤10 位十进制)
 	if c.MaxStage < 1 || c.MaxStage > 9_999_999_999 {
 		errs = append(errs, errors.New("MAX_STAGE must be between 1 and 9999999999"))
+	}
+	// 与 vo.MinCultivationDigitsLimit / vo.MaxCultivationDigitsLimit 及排行榜编码的 4 位长度前缀一致
+	if c.MaxCultivationDigits < 16 || c.MaxCultivationDigits > 4096 {
+		errs = append(errs, errors.New("MAX_CULTIVATION_DIGITS must be between 16 and 4096"))
+	}
+	if c.LocationHTTPTimeout <= 0 {
+		errs = append(errs, errors.New("LOCATION_HTTP_TIMEOUT must be positive"))
+	}
+	if c.LocationResolveLimit <= 0 {
+		errs = append(errs, errors.New("LOCATION_RESOLVE_LIMIT must be positive"))
+	}
+	if c.LocationResolveWindow < time.Second {
+		errs = append(errs, errors.New("LOCATION_RESOLVE_WINDOW must be at least 1s"))
+	}
+	if c.LocationQPS <= 0 {
+		errs = append(errs, errors.New("LOCATION_QPS must be positive"))
+	}
+	if c.LocationDailyLimit <= 0 {
+		errs = append(errs, errors.New("LOCATION_DAILY_LIMIT must be positive"))
+	}
+	if c.LocationRefreshInterval < 0 {
+		errs = append(errs, errors.New("LOCATION_REFRESH_INTERVAL must not be negative"))
 	}
 	if c.RunTicketTTL < time.Hour {
 		errs = append(errs, errors.New("RUN_TICKET_TTL must be at least 1h"))

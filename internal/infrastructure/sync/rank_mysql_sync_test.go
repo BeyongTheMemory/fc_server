@@ -60,7 +60,7 @@ func newTestSyncer(t *testing.T) (*Syncer, *repository_impl.RankRedisStorage, *s
 func execUpsert(t *testing.T, db *sql.DB, id, name string, s vo.Score, at int64) {
 	t.Helper()
 	if _, err := db.ExecContext(context.Background(), upsertSQL, id, name, s.Stage, s.StageCultivation.String(), s.TotalCultivation.String(),
-		repository_impl.ScoreKey(s), at, "203.0.113.9", "浙江省", "杭州市", "西湖区"); err != nil {
+		repository_impl.ScoreKey(s), at, "203.0.113.9", "浙江省", "杭州市"); err != nil {
 		t.Fatalf("upsert: %v", err)
 	}
 }
@@ -98,11 +98,21 @@ func TestUpsertNeverRegresses(t *testing.T) {
 	}
 }
 
+func TestUpsertStoresMaxLengthCultivation(t *testing.T) {
+	_, _, db := newTestSyncer(t)
+	long := vo.Cultivation("9" + strings.Repeat("8", vo.MaxCultivationDigitsLimit-1))
+	s := vo.Score{Stage: 9, StageCultivation: long, TotalCultivation: long}
+	execUpsert(t, db, "u_long", "长", s, 1000)
+	if got, _, _ := readBest(t, db, "u_long"); got != s {
+		t.Errorf("4096-digit cultivation not stored exactly (len %d/%d)", len(got.StageCultivation), len(got.TotalCultivation))
+	}
+}
+
 func TestSyncRoundConsumesDirtySet(t *testing.T) {
 	syncer, storage, db := newTestSyncer(t)
 	ctx := context.Background()
 	s := vo.Score{Stage: 12, StageCultivation: "3400", TotalCultivation: "98000"}
-	loc := &vo.Location{Province: "浙江省", City: "杭州市", District: "西湖区"}
+	loc := &vo.Location{Province: "浙江省", City: "杭州市"}
 	if _, _, err := storage.UploadBest(ctx, loc, &vo.UserInfo{UserId: "u_1", UserName: "阿甘"}, s, "203.0.113.9"); err != nil {
 		t.Fatalf("seed upload: %v", err)
 	}

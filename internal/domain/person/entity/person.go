@@ -16,7 +16,10 @@ type Person struct {
 	CreatedTime   int64
 	LastLoginTime int64
 	UpdatedTime   int64
-	// Revision 每次登录或资料变化时递增,用于 MySQL 备份只接受更新版本。
+	// Location 服务端解析的省市(specs/004);LocationResolvedAt 为解析时间(Unix 秒),0 表示没有地区。
+	Location           vo.Location
+	LocationResolvedAt int64
+	// Revision 每次登录、资料或地区变化时递增,用于 MySQL 备份只接受更新版本。
 	Revision        int64
 	OngoingGameMeta *vo.GameMeta
 }

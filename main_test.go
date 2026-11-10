@@ -16,6 +16,7 @@ import (
 	achievemententity "fc_server/internal/domain/achievement/entity"
 	personimpl "fc_server/internal/domain/person/application/impl"
 	"fc_server/internal/domain/person/entity"
+	personvo "fc_server/internal/domain/person/entity/vo"
 	"fc_server/internal/domain/person/persontest"
 	"fc_server/internal/domain/person/provider"
 	"fc_server/internal/domain/rank/application/impl"
@@ -44,14 +45,16 @@ type fakeRankStorage struct {
 	best      map[string]vo.Score
 	names     map[string]string
 	ips       map[string]string
+	locs      map[string]vo.Location   // 每个玩家最近一次上报时服务端使用的地区
 	boards    []*rankentity.RankResult // 依次作为 GetBoards 前几个榜单的结果
 	gotUserId string
 }
 
-func (f *fakeRankStorage) UploadBest(_ context.Context, _ *vo.Location, user *vo.UserInfo, score vo.Score, clientIP string) (bool, vo.Score, error) {
+func (f *fakeRankStorage) UploadBest(_ context.Context, loc *vo.Location, user *vo.UserInfo, score vo.Score, clientIP string) (bool, vo.Score, error) {
 	if f.best == nil {
-		f.best, f.names, f.ips = map[string]vo.Score{}, map[string]string{}, map[string]string{}
+		f.best, f.names, f.ips, f.locs = map[string]vo.Score{}, map[string]string{}, map[string]string{}, map[string]vo.Location{}
 	}
+	f.locs[user.UserId] = *loc
 	f.names[user.UserId] = user.UserName
 	f.ips[user.UserId] = clientIP
 	if cur, ok := f.best[user.UserId]; ok && cur.Compare(score) >= 0 {
@@ -73,7 +76,11 @@ func (f *fakeRankStorage) GetBoards(_ context.Context, refs []rankrepo.BoardRef,
 			out[i] = f.boards[i]
 			continue
 		}
-		out[i] = rankentity.NewRankResult("", r.Level)
+		loc := r.Location
+		if loc == nil {
+			loc = &vo.Location{}
+		}
+		out[i] = rankentity.NewRankResult(r.Level.GetLocationValue(loc), r.Level)
 		out[i].Window = r.Window
 	}
 	return out, nil
@@ -170,6 +177,7 @@ type harness struct {
 	sessions *persontest.Sessions
 	limiter  *persontest.Limiter
 	friends  *persontest.Friends
+	locator  *persontest.FakeLocationResolver
 	rank     *fakeRankStorage
 	records  *fakeRecordQueue
 	history  *fakeHistoryStore
@@ -190,6 +198,7 @@ func setup(t *testing.T, cfg *config.Config) *harness {
 		sessions: persontest.NewSessions(),
 		limiter:  persontest.NewLimiter(),
 		friends:  persontest.NewFriends(),
+		locator:  &persontest.FakeLocationResolver{Location: personvo.Location{Province: "浙江省", City: "杭州市"}},
 		rank:     &fakeRankStorage{},
 		records:  &fakeRecordQueue{},
 		history:  &fakeHistoryStore{},
@@ -203,6 +212,7 @@ func setup(t *testing.T, cfg *config.Config) *harness {
 	personimpl.Init(h.wechat, h.players, h.sessions, h.limiter, h.friends, personimpl.Options{
 		AppID: testAppID, SessionTTL: time.Hour, LoginRateLimit: 5, LoginRateWindow: time.Minute,
 		FriendTTL: time.Hour, MaxFriends: 100,
+		LocationResolver: h.locator, LocationRateLimit: 5, LocationRateWindow: time.Minute, LocationQPS: 100, LocationDailyLimit: 1000,
 	})
 	impl.Init(h.rank, 100, 10)
 	recordimpl.Init(h.records, h.history)
@@ -285,7 +295,10 @@ func assertEnvelope(t *testing.T, w *httptest.ResponseRecorder, env map[string]i
 	}
 }
 
-const uploadBody = `{"location":{"province":"浙江省","city":"杭州市","district":"西湖区"},"stage":12,"stage_cultivation":3400,"total_cultivation":98000}`
+const (
+	uploadBody  = `{"stage":12,"stage_cultivation":"3400","total_cultivation":"98000"}`
+	resolveBody = `{"latitude":30.274085,"longitude":120.155070,"coordinate_type":"gcj02"}`
+)
 
 // board 取 fetch_rank 响应中某类榜单的某个窗口,例如 board(t, env, "global", "all")。
 func board(t *testing.T, env map[string]interface{}, kind, window string) map[string]interface{} {
@@ -426,6 +439,9 @@ func TestProtectedEndpointsRequireToken(t *testing.T) {
 		{http.MethodGet, "/game_records", ""},
 		{http.MethodPost, "/upload_achievement", `{"achievement_id":"a"}`},
 		{http.MethodPost, "/runs/start", ""},
+		{http.MethodPost, "/location/resolve", resolveBody},
+		{http.MethodGet, "/users/me/location", ""},
+		{http.MethodPost, "/users/me/location/clear", ""},
 	}
 	for _, r := range routes {
 		for name, tok := range map[string]string{"missing": "", "forged": "forged-token"} {
@@ -453,7 +469,7 @@ func TestUploadIgnoresForgedUserIdInBody(t *testing.T) {
 	tokA, idA := h.login(t, "code-a")
 	_, idB := h.login(t, "code-b")
 
-	forged := fmt.Sprintf(`{"user_id":%q,"user_name":"冒充者","location":{"province":"浙江省"},"stage":50,"stage_cultivation":0,"total_cultivation":0}`, idB)
+	forged := fmt.Sprintf(`{"user_id":%q,"user_name":"冒充者","location":{"province":"浙江省"},"stage":50,"stage_cultivation":"0","total_cultivation":"0"}`, idB)
 	w, env := h.do(t, http.MethodPost, "/upload_score", tokA, forged)
 	assertEnvelope(t, w, env, http.StatusOK)
 
@@ -463,12 +479,18 @@ func TestUploadIgnoresForgedUserIdInBody(t *testing.T) {
 	if h.rank.best[idA].Stage != 50 || h.rank.names[idA] != "无名" || h.rank.ips[idA] != "192.0.2.1" {
 		t.Errorf("score stored as %v / name %q, want A with server nickname", h.rank.best, h.rank.names[idA])
 	}
+	if h.rank.locs[idA] != (vo.Location{}) {
+		t.Errorf("client-supplied location must be ignored, got %+v", h.rank.locs[idA])
+	}
 
 	w, env = h.do(t, http.MethodPost, "/fetch_rank", tokA,
 		fmt.Sprintf(`{"user_id":%q,"location":{"province":"浙江省"}}`, idB))
 	assertEnvelope(t, w, env, http.StatusOK)
 	if h.rank.gotUserId != idA {
 		t.Errorf("self rank computed for %s, want %s", h.rank.gotUserId, idA)
+	}
+	if env["data"].(map[string]interface{})["region"] != nil {
+		t.Error("client-supplied location must not create a region board")
 	}
 }
 
@@ -484,15 +506,24 @@ func TestUploadScoreValidationAndEnvelope(t *testing.T) {
 		best["total_cultivation"] != "98000" {
 		t.Errorf("data = %v (cultivation must be returned as decimal strings)", data)
 	}
-	// 超过安全整数的修为必须以字符串上报
-	w, env = h.do(t, http.MethodPost, "/upload_score", tok, `{"stage":40,"stage_cultivation":"9.31009731811524e+23","total_cultivation":"123456789012345678901234567890"}`)
+	// 超过安全整数与 int64 的修为逐位保留
+	w, env = h.do(t, http.MethodPost, "/upload_score", tok, `{"stage":40,"stage_cultivation":"9007199254740993","total_cultivation":"123456789012345678901234567890"}`)
 	assertEnvelope(t, w, env, http.StatusOK)
-	if best := env["data"].(map[string]interface{})["best"].(map[string]interface{}); best["stage_cultivation"] != "931009731811524000000000" ||
+	if best := env["data"].(map[string]interface{})["best"].(map[string]interface{}); best["stage_cultivation"] != "9007199254740993" ||
 		best["total_cultivation"] != "123456789012345678901234567890" {
 		t.Errorf("big best = %v", best)
 	}
-	w, env = h.do(t, http.MethodPost, "/upload_score", tok, `{"stage":41,"stage_cultivation":1,"total_cultivation":9007199254740993}`)
-	assertEnvelope(t, w, env, http.StatusBadRequest)
+	// 修为只接受规范十进制字符串
+	for _, bad := range []string{
+		`{"stage":41,"stage_cultivation":1,"total_cultivation":"1"}`,
+		`{"stage":41,"stage_cultivation":"1","total_cultivation":9007199254740993}`,
+		`{"stage":41,"stage_cultivation":"1","total_cultivation":"9.31009731811524e+23"}`,
+		`{"stage":41,"stage_cultivation":"01","total_cultivation":"1"}`,
+		`{"stage":41,"stage_cultivation":"1","total_cultivation":"1` + strings.Repeat("0", 1024) + `"}`,
+	} {
+		w, env = h.do(t, http.MethodPost, "/upload_score", tok, bad)
+		assertEnvelope(t, w, env, http.StatusBadRequest)
+	}
 
 	w, env = h.do(t, http.MethodPost, "/upload_score", tok, strings.Replace(uploadBody, `"stage":12`, `"stage":0`, 1))
 	assertEnvelope(t, w, env, http.StatusBadRequest)
@@ -518,8 +549,9 @@ func TestFetchRankEnvelopeAndPayload(t *testing.T) {
 		{UserInfo: &vo.UserInfo{UserId: id, UserName: "阿甘"}, Score: global.SelfScore, CreateTime: 123},
 	}
 	h.rank.boards = []*rankentity.RankResult{global}
+	h.do(t, http.MethodPost, "/location/resolve", tok, resolveBody)
 
-	w, env := h.do(t, http.MethodPost, "/fetch_rank", tok, `{"location":{"province":"浙江省","city":"杭州市"}}`)
+	w, env := h.do(t, http.MethodPost, "/fetch_rank", tok, `{}`)
 	assertEnvelope(t, w, env, http.StatusOK)
 	data := env["data"].(map[string]interface{})
 	if hidden, ok := data["hidden"]; !ok || hidden != false {
@@ -541,8 +573,8 @@ func TestFetchRankEnvelopeAndPayload(t *testing.T) {
 		e["stage"].(float64) != 12 || e["stage_cultivation"] != "3400" || e["total_cultivation"] != "98000" {
 		t.Errorf("entry = %v", e)
 	}
-	// 城市人数不足(fake 计数为 0)→ 地榜退回省份
-	if region := board(t, env, "region", "week"); region["scope"] != "province" || region["self_score"] != nil {
+	// 城市人数不足(fake 计数为 0)→ 地榜退回玩家保存地区的省份
+	if region := board(t, env, "region", "week"); region["scope"] != "province" || region["address"] != "浙江省" || region["self_score"] != nil {
 		t.Errorf("region week = %v", region)
 	}
 	if week := board(t, env, "global", "week"); week["self_rank"].(float64) != 0 || week["self_score"] != nil {
@@ -754,7 +786,8 @@ func TestEndToEndWithRedis(t *testing.T) {
 		repository_impl.NewRateLimiterRedis(client),
 		repository_impl.NewFriendRedisStorage(client),
 		personimpl.Options{AppID: testAppID, SessionTTL: time.Hour, LoginRateLimit: 5, LoginRateWindow: time.Minute,
-			FriendTTL: time.Hour, MaxFriends: 100})
+			FriendTTL: time.Hour, MaxFriends: 100,
+			LocationResolver: h.locator, LocationRateLimit: 5, LocationRateWindow: time.Minute, LocationQPS: 100, LocationDailyLimit: 1000})
 	impl.Init(repository_impl.NewRankRedisStorage(client), 100, 1)
 	runimpl.Init(repository_impl.NewRunRedisStorage(client), repository_impl.NewRateLimiterRedis(client),
 		runimpl.Options{TicketTTL: time.Hour, StartLimit: 100, StartWindow: time.Hour})
@@ -765,10 +798,12 @@ func TestEndToEndWithRedis(t *testing.T) {
 	}
 	w, env := h.do(t, http.MethodPatch, "/users/me/profile", tok, `{"nickname":"阿甘🎴"}`)
 	assertEnvelope(t, w, env, http.StatusOK)
+	w, env = h.do(t, http.MethodPost, "/location/resolve", tok, resolveBody)
+	assertEnvelope(t, w, env, http.StatusOK)
 	w, env = h.do(t, http.MethodPost, "/upload_score", tok, uploadBody)
 	assertEnvelope(t, w, env, http.StatusOK)
 
-	w, env = h.do(t, http.MethodPost, "/fetch_rank", tok, `{"location":{"province":"浙江省","city":"杭州市"}}`)
+	w, env = h.do(t, http.MethodPost, "/fetch_rank", tok, `{}`)
 	assertEnvelope(t, w, env, http.StatusOK)
 	top := board(t, env, "global", "all")
 	if e := entries(top)[0]; e["user_id"] != id || e["user_name"] != "阿甘🎴" || e["stage"].(float64) != 12 || top["self_rank"].(float64) != 1 {
@@ -778,16 +813,22 @@ func TestEndToEndWithRedis(t *testing.T) {
 	if r := board(t, env, "region", "all"); r["scope"] != "city" || r["address"] != "杭州市" || r["self_rank"].(float64) != 1 {
 		t.Errorf("region all = %v", r)
 	}
-	if rev := client.HGet(ctx, "player:dirty", id).Val(); rev != "2" {
-		t.Errorf("player dirty revision = %q, want 2 (login + profile)", rev)
+	if rev := client.HGet(ctx, "player:dirty", id).Val(); rev != "3" {
+		t.Errorf("player dirty revision = %q, want 3 (login + profile + location)", rev)
+	}
+	if vals := client.HMGet(ctx, "player:"+id, "province", "city").Val(); vals[0] != "浙江省" || vals[1] != "杭州市" {
+		t.Errorf("saved location = %v", vals)
 	}
 
 	tokB, idB := h.login(t, "code-b")
+	h.locator.Location = personvo.Location{Province: "上海市", City: "上海市"}
+	w, env = h.do(t, http.MethodPost, "/location/resolve", tokB, resolveBody)
+	assertEnvelope(t, w, env, http.StatusOK)
 	// B 关卡相同但最后一关修为更高 → 排在 A 前面
 	w, env = h.do(t, http.MethodPost, "/upload_score", tokB,
-		`{"location":{"province":"上海市"},"stage":12,"stage_cultivation":3401,"total_cultivation":3401,"profile":{"nickname":"小B","avatar_url":"https://thirdwx.qlogo.cn/b/132"}}`)
+		`{"stage":12,"stage_cultivation":"3401","total_cultivation":"3401","profile":{"nickname":"小B","avatar_url":"https://thirdwx.qlogo.cn/b/132"}}`)
 	assertEnvelope(t, w, env, http.StatusOK)
-	w, env = h.do(t, http.MethodPost, "/fetch_rank", tok, `{"location":{"province":"浙江省","city":"杭州市"}}`)
+	w, env = h.do(t, http.MethodPost, "/fetch_rank", tok, `{}`)
 	assertEnvelope(t, w, env, http.StatusOK)
 	top = board(t, env, "global", "all")
 	first := entries(top)[0]
@@ -800,7 +841,7 @@ func TestEndToEndWithRedis(t *testing.T) {
 
 	// B 改资料后,无需重新上传,榜单立即显示新昵称
 	h.do(t, http.MethodPatch, "/users/me/profile", tokB, `{"nickname":"大B","avatar_url":""}`)
-	_, env = h.do(t, http.MethodPost, "/fetch_rank", tok, `{"location":{"province":"浙江省","city":"杭州市"}}`)
+	_, env = h.do(t, http.MethodPost, "/fetch_rank", tok, `{}`)
 	first = entries(board(t, env, "global", "all"))[0]
 	if first["user_name"] != "大B" || first["avatar_url"] != "" {
 		t.Errorf("B's entry after profile change = %v", first)
@@ -814,7 +855,7 @@ func TestEndToEndWithRedis(t *testing.T) {
 	h.wechat.Friends["openid-a"] = []string{"openid-b"}
 	w, env = h.do(t, http.MethodPost, "/friends/sync", tok, `{"code":"code-a2","encrypted_data":"ZW5j","iv":"aXY="}`)
 	assertEnvelope(t, w, env, http.StatusOK)
-	_, env = h.do(t, http.MethodPost, "/fetch_rank", tok, `{"location":{"province":"浙江省","city":"杭州市"}}`)
+	_, env = h.do(t, http.MethodPost, "/fetch_rank", tok, `{}`)
 	friend := board(t, env, "friend", "week")
 	if fe := entries(friend); len(fe) != 2 || fe[0]["user_id"] != idB || fe[1]["user_id"] != id || friend["self_rank"].(float64) != 2 {
 		t.Errorf("friend week = %v", friend)
@@ -877,11 +918,137 @@ func TestEndToEndWithRedis(t *testing.T) {
 	assertEnvelope(t, w, env, http.StatusUnauthorized)
 }
 
+func TestLocationRoutes(t *testing.T) {
+	h := setup(t, nil)
+	tok, id := h.login(t, "code-a")
+	location := func(env map[string]interface{}) interface{} { return env["data"].(map[string]interface{})["location"] }
+
+	// 尚未解析:location 与 resolved_at 均为 null,响应不可缓存
+	w, env := h.do(t, http.MethodGet, "/users/me/location", tok, "")
+	assertEnvelope(t, w, env, http.StatusOK)
+	if d := env["data"].(map[string]interface{}); d["location"] != nil || d["resolved_at"] != nil {
+		t.Errorf("empty location = %v", d)
+	}
+	if w.Header().Get("Cache-Control") != "no-store" {
+		t.Error("location response must be no-store")
+	}
+
+	for _, bad := range []string{
+		`{"latitude":30.2,"longitude":120.1}`,
+		`{"latitude":30.2,"longitude":120.1,"coordinate_type":"bd09"}`,
+		`{"latitude":91,"longitude":120.1,"coordinate_type":"gcj02"}`,
+		`{"latitude":30.2,"longitude":-181,"coordinate_type":"gcj02"}`,
+		`{"longitude":120.1,"coordinate_type":"gcj02"}`,
+		`{"latitude":"30.2","longitude":120.1,"coordinate_type":"gcj02"}`,
+	} {
+		w, env = h.do(t, http.MethodPost, "/location/resolve", tok, bad)
+		assertEnvelope(t, w, env, http.StatusBadRequest)
+	}
+	if h.locator.Calls != 0 {
+		t.Fatal("invalid requests must not reach the map provider")
+	}
+
+	w, env = h.do(t, http.MethodPost, "/location/resolve", tok, resolveBody)
+	assertEnvelope(t, w, env, http.StatusOK)
+	if w.Header().Get("Cache-Control") != "no-store" {
+		t.Error("resolve response must be no-store")
+	}
+	loc, _ := location(env).(map[string]interface{})
+	if loc["province"] != "浙江省" || loc["city"] != "杭州市" || env["data"].(map[string]interface{})["resolved_at"] == nil {
+		t.Errorf("resolved = %v", env["data"])
+	}
+	if c := h.locator.Last; c.Type != "gcj02" || c.Latitude != 30.274085 || c.Longitude != 120.155070 {
+		t.Errorf("provider got %+v", c)
+	}
+	w, env = h.do(t, http.MethodGet, "/users/me/location", tok, "")
+	if loc, _ := location(env).(map[string]interface{}); loc["city"] != "杭州市" {
+		t.Errorf("saved location = %v", env["data"])
+	}
+	// 成绩使用服务端保存的地区,忽略请求中的 location
+	h.do(t, http.MethodPost, "/upload_score", tok, `{"location":{"province":"上海市"},"stage":3,"stage_cultivation":"1","total_cultivation":"1"}`)
+	if h.rank.locs[id] != (vo.Location{Province: "浙江省", City: "杭州市"}) {
+		t.Errorf("upload used location %+v", h.rank.locs[id])
+	}
+
+	// 解析失败按类别返回,且保留原地区
+	for err, status := range map[error]int{
+		provider.ErrLocationUnresolvable: http.StatusUnprocessableEntity,
+		provider.ErrUpstream:             http.StatusBadGateway,
+		provider.ErrUpstreamTimeout:      http.StatusGatewayTimeout,
+	} {
+		h.locator.Err = fmt.Errorf("reverse geocode: %w", err)
+		w, env = h.do(t, http.MethodPost, "/location/resolve", tok, resolveBody)
+		assertEnvelope(t, w, env, status)
+	}
+	h.locator.Err = nil
+	if p, _ := h.players.Get(context.Background(), id); p.Location.City != "杭州市" {
+		t.Errorf("failed resolve replaced location: %+v", p.Location)
+	}
+	// 供应商返回不可用的地区(无省份)→ 422
+	h.locator.Location = personvo.Location{City: "某市"}
+	w, env = h.do(t, http.MethodPost, "/location/resolve", tok, resolveBody)
+	assertEnvelope(t, w, env, http.StatusUnprocessableEntity)
+	h.locator.Location = personvo.Location{Province: "浙江省", City: "杭州市"}
+
+	// 按玩家限流:每窗口 5 次(前面已调用 5 次)
+	w, env = h.do(t, http.MethodPost, "/location/resolve", tok, resolveBody)
+	assertEnvelope(t, w, env, http.StatusTooManyRequests)
+	if _, ok := h.limiter.Counts["location:"+id]; !ok {
+		t.Errorf("limiter keys = %v, want per-player location key", h.limiter.Counts)
+	}
+
+	// 清除幂等;之后成绩只进天榜,profile 不受影响
+	for i := 0; i < 2; i++ {
+		w, env = h.do(t, http.MethodPost, "/users/me/location/clear", tok, "")
+		assertEnvelope(t, w, env, http.StatusOK)
+		if env["data"] != nil {
+			t.Errorf("clear data = %v", env["data"])
+		}
+	}
+	_, env = h.do(t, http.MethodGet, "/users/me/location", tok, "")
+	if location(env) != nil {
+		t.Errorf("location after clear = %v", env["data"])
+	}
+	h.do(t, http.MethodPost, "/upload_score", tok, `{"stage":4,"stage_cultivation":"1","total_cultivation":"1"}`)
+	if h.rank.locs[id] != (vo.Location{}) {
+		t.Errorf("upload after clear used location %+v", h.rank.locs[id])
+	}
+
+	// 坐标不得出现在日志中
+	for _, entry := range h.logs.All() {
+		text := fmt.Sprintf("%s %v", entry.Message, entry.ContextMap())
+		if strings.Contains(text, "30.274085") || strings.Contains(text, "120.15507") {
+			t.Errorf("log leaks coordinates: %s", text)
+		}
+	}
+
+	// 未配置地图服务 → 503
+	personimpl.Init(h.wechat, h.players, h.sessions, h.limiter, h.friends, personimpl.Options{
+		AppID: testAppID, SessionTTL: time.Hour, LoginRateLimit: 100, LoginRateWindow: time.Minute,
+		LocationRateLimit: 5, LocationRateWindow: time.Minute, LocationQPS: 100, LocationDailyLimit: 1000,
+	})
+	tokB, _ := h.login(t, "code-b")
+	w, env = h.do(t, http.MethodPost, "/location/resolve", tokB, resolveBody)
+	assertEnvelope(t, w, env, http.StatusServiceUnavailable)
+
+	// 地图服务额度用完(全局预算或供应商 120/121)→ 503,提示稍后重试
+	h.locator.Err = fmt.Errorf("reverse geocode: %w", provider.ErrLocationBusy)
+	personimpl.Init(h.wechat, h.players, h.sessions, h.limiter, h.friends, personimpl.Options{
+		AppID: testAppID, SessionTTL: time.Hour, LoginRateLimit: 100, LoginRateWindow: time.Minute,
+		LocationResolver: h.locator, LocationRateLimit: 100, LocationRateWindow: time.Minute, LocationQPS: 100, LocationDailyLimit: 1000,
+	})
+	w, env = h.do(t, http.MethodPost, "/location/resolve", tokB, resolveBody)
+	assertEnvelope(t, w, env, http.StatusServiceUnavailable)
+	if env["msg"] != "location service is busy, retry later" {
+		t.Errorf("busy msg = %v", env["msg"])
+	}
+}
+
 func TestUploadWithInvalidProfileReturns400(t *testing.T) {
 	h := setup(t, nil)
 	tok, id := h.login(t, "code-a")
 	w, env := h.do(t, http.MethodPost, "/upload_score", tok,
-		`{"location":{"province":"浙江省"},"stage":1,"stage_cultivation":0,"total_cultivation":0,"profile":{"nickname":"","avatar_url":""}}`)
+		`{"stage":1,"stage_cultivation":"0","total_cultivation":"0","profile":{"nickname":"","avatar_url":""}}`)
 	assertEnvelope(t, w, env, http.StatusBadRequest)
 	if _, ok := h.rank.best[id]; ok {
 		t.Error("score must not be stored when profile is invalid")

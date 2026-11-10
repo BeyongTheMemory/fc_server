@@ -104,7 +104,7 @@ func sc(stage, last, total int64) vo.Score {
 	return vo.Score{Stage: stage, StageCultivation: vo.CultivationFromInt(last), TotalCultivation: vo.CultivationFromInt(total)}
 }
 
-var hangzhou = &vo.Location{Province: "浙江省", City: "杭州市", District: "西湖区"}
+var hangzhou = &vo.Location{Province: "浙江省", City: "杭州市"}
 
 func TestUploadScoreOnlyKeepsBest(t *testing.T) {
 	fake := newFakeStorage()

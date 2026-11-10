@@ -9,29 +9,49 @@ import (
 	personvo "fc_server/internal/domain/person/entity/vo"
 	"fc_server/internal/domain/rank/entity"
 	"fc_server/internal/domain/rank/entity/vo"
-	"fc_server/internal/processor/dto"
 )
-
-func validFetchReq() *dto.FetchRankListRequest {
-	return &dto.FetchRankListRequest{
-		Location: &dto.LocationDto{Province: "浙江省", City: "杭州市", District: "西湖区"},
-	}
-}
 
 func score(stage int64) vo.Score {
 	return vo.Score{Stage: stage, StageCultivation: vo.CultivationFromInt(stage * 10), TotalCultivation: vo.CultivationFromInt(stage * 100)}
 }
 
-func TestFetchRankValidationErrors(t *testing.T) {
-	initRank(&fakeStorage{})
+func TestFetchRankRegionUsesSavedLocation(t *testing.T) {
+	fake := &fakeStorage{}
+	initRank(fake)
 	setupPlayers(t)
-	req := validFetchReq()
-	req.Location.District = "西|湖"
-	if _, err := FetchRankList(context.Background(), testUserID, req); !errors.Is(err, ErrInvalidParam) {
-		t.Errorf("district with pipe: err = %v, want ErrInvalidParam", err)
+	resp, err := FetchRankList(context.Background(), testUserID)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := FetchRankList(context.Background(), testUserID, nil); !errors.Is(err, ErrInvalidParam) {
-		t.Errorf("nil request: err = %v, want ErrInvalidParam", err)
+	if resp.Region == nil || resp.Region.All == nil {
+		t.Fatalf("region boards missing: %+v", resp.Region)
+	}
+	// 城市人数(fake 为 0)不足,三个窗口都回退省榜
+	var regionRefs int
+	for _, ref := range fake.gotRefs {
+		if ref.Level == vo.Nation {
+			continue
+		}
+		regionRefs++
+		if ref.Level != vo.Province || *ref.Location != (vo.Location{Province: "浙江省", City: "杭州市"}) {
+			t.Errorf("region ref = %+v / %+v", ref, ref.Location)
+		}
+	}
+	if regionRefs != len(entity.Windows) {
+		t.Errorf("region refs = %d, want %d", regionRefs, len(entity.Windows))
+	}
+
+	// 没有保存地区:region 为 null,天榜照常
+	resp, err = FetchRankList(context.Background(), unnamedUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Region != nil || resp.Global == nil {
+		t.Errorf("no location: region=%+v global=%+v", resp.Region, resp.Global)
+	}
+	// 玩家记录不存在 → 401
+	if _, err := FetchRankList(context.Background(), "wx_ghost"); !errors.Is(err, application.ErrUnauthenticated) {
+		t.Errorf("unknown player err = %v", err)
 	}
 }
 
@@ -53,7 +73,7 @@ func TestFetchRankMapsBoardsAndEnrichesProfiles(t *testing.T) {
 		t.Fatalf("seed avatar: %v", err)
 	}
 
-	resp, err := FetchRankList(context.Background(), testUserID, validFetchReq())
+	resp, err := FetchRankList(context.Background(), testUserID)
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
@@ -101,12 +121,9 @@ func TestFetchRankFriendBoardAfterSync(t *testing.T) {
 	_, friends := setupPerson(t)
 	friends.Data[testUserID] = []string{unnamedUser}
 
-	resp, err := FetchRankList(context.Background(), testUserID, &dto.FetchRankListRequest{})
+	resp, err := FetchRankList(context.Background(), testUserID)
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
-	}
-	if resp.Region != nil {
-		t.Errorf("region must be null without location: %+v", resp.Region)
 	}
 	if resp.Friend == nil || resp.Friend.All == nil {
 		t.Fatalf("friend boards missing: %+v", resp.Friend)
@@ -124,7 +141,7 @@ func TestFetchRankProfileLookupFailure(t *testing.T) {
 	initRank(&fakeStorage{boards: []*entity.RankResult{global}})
 	players := setupPlayers(t)
 	players.Err = errors.New("redis down")
-	if _, err := FetchRankList(context.Background(), testUserID, validFetchReq()); !errors.Is(err, application.ErrUnavailable) {
+	if _, err := FetchRankList(context.Background(), testUserID); !errors.Is(err, application.ErrUnavailable) {
 		t.Errorf("err = %v, want ErrUnavailable", err)
 	}
 }
@@ -149,7 +166,7 @@ func TestFetchRankHiddenReturnsNoBoards(t *testing.T) {
 	Init(100_000, true)
 	t.Cleanup(func() { Init(100_000, false) })
 
-	resp, err := FetchRankList(context.Background(), testUserID, validFetchReq())
+	resp, err := FetchRankList(context.Background(), testUserID)
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
@@ -158,11 +175,5 @@ func TestFetchRankHiddenReturnsNoBoards(t *testing.T) {
 	}
 	if fake.gotUserId != "" {
 		t.Error("hidden leaderboard must not query the boards")
-	}
-	// 参数仍然校验
-	bad := validFetchReq()
-	bad.Location.Province = "浙|江"
-	if _, err := FetchRankList(context.Background(), testUserID, bad); !errors.Is(err, ErrInvalidParam) {
-		t.Errorf("invalid request err = %v", err)
 	}
 }

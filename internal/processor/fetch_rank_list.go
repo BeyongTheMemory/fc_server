@@ -2,7 +2,6 @@ package processor
 
 import (
 	"context"
-	"fmt"
 
 	personimpl "fc_server/internal/domain/person/application/impl"
 	"fc_server/internal/domain/rank/application/impl"
@@ -10,21 +9,22 @@ import (
 	"fc_server/internal/processor/dto"
 )
 
-// FetchRankList 返回已认证玩家的天榜、地榜与人榜;"我的排名"只按登录身份计算,
+// FetchRankList 返回已认证玩家的天榜、地榜与人榜;"我的排名"只按登录身份计算,地榜按玩家保存的省市,
 // 榜单成员的昵称头像按其当前资料批量补全。
-func FetchRankList(ctx context.Context, userID string, req *dto.FetchRankListRequest) (*dto.FetchRankListResponse, error) {
-	if err := req.Validate(); err != nil {
-		return nil, fmt.Errorf("%w: %s", ErrInvalidParam, err.Error())
-	}
+func FetchRankList(ctx context.Context, userID string) (*dto.FetchRankListResponse, error) {
 	if leaderboardHide {
 		return &dto.FetchRankListResponse{Hidden: true}, nil
 	}
 	users := personimpl.GetUserApplicationImpl()
+	player, err := users.GetPlayer(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
 	friendIDs, err := users.GetFriendIDs(ctx, userID)
 	if err != nil {
 		return nil, err
 	}
-	boards, err := impl.GetRankApplicationImpl().GetRank(ctx, req.Location.ToLocation(), userID, friendIDs)
+	boards, err := impl.GetRankApplicationImpl().GetRank(ctx, rankLocation(player), userID, friendIDs)
 	if err != nil {
 		return nil, err
 	}

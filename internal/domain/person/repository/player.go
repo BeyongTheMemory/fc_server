@@ -26,4 +26,10 @@ type PlayerRepository interface {
 	// UpdateProfile 原子更新资料;与现有资料相同时不递增 revision、不重复标脏。
 	// 玩家不存在返回 ErrPlayerNotFound。
 	UpdateProfile(ctx context.Context, userID string, profile vo.Profile, now int64) (*entity.Person, error)
+	// SetLocation 原子保存解析得到的省市与解析时间(now),递增 revision 并标记待备份;
+	// 不改动昵称头像。玩家不存在返回 ErrPlayerNotFound。
+	SetLocation(ctx context.Context, userID string, location vo.Location, now int64) (*entity.Person, error)
+	// ClearLocation 清除省市与解析时间;本来就没有地区时不递增 revision(幂等)。
+	// 玩家不存在返回 ErrPlayerNotFound。
+	ClearLocation(ctx context.Context, userID string, now int64) (*entity.Person, error)
 }

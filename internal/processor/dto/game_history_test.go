@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"fc_server/internal/domain/rank/entity/vo"
 	"fc_server/internal/domain/record/entity"
 )
 
@@ -52,7 +53,7 @@ func TestParseGameHistoryUploadRejects(t *testing.T) {
 		"cultivation leading0": replace(`"864000"`, `"0864000"`),
 		"cultivation decimal":  replace(`"864000"`, `"8640.5"`),
 		"cultivation sci":      replace(`"864000"`, `"8.64e+5"`),
-		"cultivation too long": replace(`"864000"`, `"1`+strings.Repeat("0", 320)+`"`),
+		"cultivation too long": replace(`"864000"`, `"1`+strings.Repeat("0", vo.DefaultCultivationDigits)+`"`),
 		"cultivation empty":    replace(`"864000"`, `""`),
 		"unknown field":        replace(`"stage":12`, `"seed":"abc","stage":12`),
 		"trailing garbage":     validHistoryBody + `{"x":1}`,
@@ -69,10 +70,10 @@ func TestParseGameHistoryUploadRejects(t *testing.T) {
 	if _, err := ParseGameHistoryUpload([]byte(ok)); err != nil {
 		t.Errorf("128-char stage_name rejected: %v", err)
 	}
-	// 320 位修为(上限)合法
-	ok = strings.Replace(validHistoryBody, `"864000"`, `"1`+strings.Repeat("0", 319)+`"`, 1)
+	// 默认上限位数的修为合法
+	ok = strings.Replace(validHistoryBody, `"864000"`, `"1`+strings.Repeat("0", vo.DefaultCultivationDigits-1)+`"`, 1)
 	if _, err := ParseGameHistoryUpload([]byte(ok)); err != nil {
-		t.Errorf("320-digit cultivation rejected: %v", err)
+		t.Errorf("max-digit cultivation rejected: %v", err)
 	}
 }
 

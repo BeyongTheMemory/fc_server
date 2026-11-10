@@ -10,21 +10,19 @@ CREATE TABLE IF NOT EXISTS user_best_score (
   user_id           VARCHAR(64)  NOT NULL,
   user_name         VARCHAR(64)  NOT NULL DEFAULT '',
   stage             BIGINT       NOT NULL,
-  stage_cultivation VARCHAR(320) CHARACTER SET ascii NOT NULL,
-  total_cultivation VARCHAR(320) CHARACTER SET ascii NOT NULL,
-  score_key         VARCHAR(700) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  stage_cultivation VARCHAR(4096) CHARACTER SET ascii NOT NULL,
+  total_cultivation VARCHAR(4096) CHARACTER SET ascii NOT NULL,
+  score_key         VARCHAR(8210) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   achieved_at       BIGINT       NOT NULL,
   client_ip         VARCHAR(45)  NOT NULL DEFAULT '',
   province          VARCHAR(64)  NOT NULL DEFAULT '',
   city              VARCHAR(64)  NOT NULL DEFAULT '',
-  district          VARCHAR(64)  NOT NULL DEFAULT '',
   updated_at        TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP
                                  ON UPDATE CURRENT_TIMESTAMP,
-  PRIMARY KEY (user_id),
-  KEY idx_region_score (province, city, district, score_key)
+  PRIMARY KEY (user_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
--- 玩家资料(微信身份、昵称头像)
+-- 玩家资料(微信身份、昵称头像、服务端解析的省市;不保存坐标)
 CREATE TABLE IF NOT EXISTS player_profile (
   user_id       VARCHAR(64)   NOT NULL,
   appid         VARCHAR(64)   NOT NULL,
@@ -35,6 +33,9 @@ CREATE TABLE IF NOT EXISTS player_profile (
   last_login_at BIGINT        NOT NULL,
   updated_at    BIGINT        NOT NULL,
   revision      BIGINT        NOT NULL,
+  province      VARCHAR(64)   NOT NULL DEFAULT '',
+  city          VARCHAR(64)   NOT NULL DEFAULT '',
+  location_at   BIGINT        NOT NULL DEFAULT 0,
   synced_at     TIMESTAMP     NOT NULL DEFAULT CURRENT_TIMESTAMP
                               ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (user_id),

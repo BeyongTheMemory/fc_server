@@ -36,6 +36,10 @@ func ErrorStatus(err error) (int, string) {
 		return http.StatusUnauthorized, "invalid or expired login code"
 	case errors.Is(err, application.ErrUnauthenticated):
 		return http.StatusUnauthorized, "unauthorized"
+	case errors.Is(err, provider.ErrLocationUnresolvable):
+		return http.StatusUnprocessableEntity, "location is outside the supported area"
+	case errors.Is(err, provider.ErrLocationBusy):
+		return http.StatusServiceUnavailable, "location service is busy, retry later"
 	case errors.Is(err, provider.ErrRiskBlocked):
 		return http.StatusForbidden, "login is temporarily unavailable"
 	case errors.Is(err, provider.ErrRateLimited), errors.Is(err, application.ErrTooManyAttempts):

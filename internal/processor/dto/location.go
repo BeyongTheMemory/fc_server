@@ -1,65 +1,78 @@
 package dto
 
 import (
-	"fmt"
-	"strings"
-	"unicode/utf8"
+	"errors"
+	"math"
 
-	"fc_server/internal/domain/rank/entity/vo"
+	"fc_server/internal/domain/person/entity"
+	"fc_server/internal/domain/person/provider"
 )
 
-const (
-	maxRegionLen = 32
-	// illegalPathRune 是 Redis 榜单 key 的路径分隔符,禁止出现在地区字段中
-	illegalPathRune = "|"
-)
-
-// LocationDto 玩家地区,由客户端上报,决定参与哪些地区榜。
+// ResolveLocationRequest POST /location/resolve,需要 `Authorization: Bearer <token>`。
+//
+//	{"latitude":30.2,"longitude":120.1,"coordinate_type":"gcj02"}
+//
+// 服务端用腾讯位置服务逆地址解析出标准省市并保存到当前玩家,之后 /upload_score 与 /fetch_rank
+// 都使用这份地区(客户端无法指定地区)。坐标只用于本次解析,不落库、不写日志、不回显。
 //
 // 客户端要求:
-//   - 微信 UserInfo 已不再返回 province/city/country,不能从用户信息取地区;
-//     需通过 wx.getLocation(须在隐私保护指引中声明位置信息并获得授权)加逆地址解析得到,
-//     或由玩家手动选择。
-//   - 省、市、区按层级填写:未知的层级留空,只填到已知的最细层级
-//     (例如只知道省份就只填 province);市级榜需要省+市,区级榜需要省+市+区。
-//   - 每个字段 ≤32 个字符,不能包含 "|"。
+//   - 玩家主动开启“地区榜”位置用途授权(scope.userFuzzyLocation)后,调用
+//     wx.getFuzzyLocation({type:'gcj02'}) 取模糊坐标再调用本接口;已授权时可在进入排行榜前自动调用,
+//     拒绝授权时不调用,地榜显示空态与“开启地区榜”入口。不要用 wx.getLocation 精确定位代替。
+//   - latitude ∈ [-90,90]、longitude ∈ [-180,180],JSON 数字;coordinate_type 必填,"gcj02" 或 "wgs84"。
+//   - 同一玩家每分钟最多 5 次(LOCATION_RESOLVE_LIMIT/WINDOW),超出 429。解析一次即可多端共享,
+//     不需要每次启动都调用;建议地区为空或 resolved_at 超过约 1 天时再刷新。
+//   - 422:海外、海域或无法确定省份,地区保持原样;502/504:地图服务失败或超时,可稍后重试,地区保持原样;
+//     503:服务端未配置地图服务。以上情况天榜、人榜照常可用。
+type ResolveLocationRequest struct {
+	Latitude       *float64 `json:"latitude"`
+	Longitude      *float64 `json:"longitude"`
+	CoordinateType string   `json:"coordinate_type"`
+}
+
+func (r *ResolveLocationRequest) Validate() error {
+	if r == nil {
+		return errors.New("request body is required")
+	}
+	if r.Latitude == nil || r.Longitude == nil {
+		return errors.New("latitude and longitude are required")
+	}
+	lat, lng := *r.Latitude, *r.Longitude
+	if math.IsNaN(lat) || math.IsNaN(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180 {
+		return errors.New("latitude must be within [-90,90] and longitude within [-180,180]")
+	}
+	switch provider.CoordinateType(r.CoordinateType) {
+	case provider.CoordinateGCJ02, provider.CoordinateWGS84:
+		return nil
+	default:
+		return errors.New(`coordinate_type must be "gcj02" or "wgs84"`)
+	}
+}
+
+func (r *ResolveLocationRequest) ToCoordinate() provider.Coordinate {
+	return provider.Coordinate{Latitude: *r.Latitude, Longitude: *r.Longitude, Type: provider.CoordinateType(r.CoordinateType)}
+}
+
+// LocationDto 服务端保存的标准省市。直辖市的 province 与 city 同名;city 可能为空(只参与省榜)。
 type LocationDto struct {
 	Province string `json:"province"`
 	City     string `json:"city"`
-	District string `json:"district"`
 }
 
-func (l *LocationDto) ToLocation() *vo.Location {
-	if l == nil {
-		return &vo.Location{}
-	}
-	return &vo.Location{
-		Province: strings.TrimSpace(l.Province),
-		City:     strings.TrimSpace(l.City),
-		District: strings.TrimSpace(l.District),
-	}
+// LocationResponse POST /location/resolve、GET /users/me/location 的响应。
+// 没有地区时 {"location":null,"resolved_at":null}。resolved_at 为解析时间(Unix 秒)。
+type LocationResponse struct {
+	Location   *LocationDto `json:"location"`
+	ResolvedAt *int64       `json:"resolved_at"`
 }
 
-// Validate 校验地区字段;location 可省略(不参与地区榜)。
-func (l *LocationDto) Validate() error {
-	if l == nil {
-		return nil
+func NewLocationResponse(p *entity.Person) *LocationResponse {
+	if p == nil || p.Location.Province == "" {
+		return &LocationResponse{}
 	}
-	regions := []struct {
-		name  string
-		value string
-	}{
-		{"province", l.Province},
-		{"city", l.City},
-		{"district", l.District},
+	at := p.LocationResolvedAt
+	return &LocationResponse{
+		Location:   &LocationDto{Province: p.Location.Province, City: p.Location.City},
+		ResolvedAt: &at,
 	}
-	for _, region := range regions {
-		if utf8.RuneCountInString(region.value) > maxRegionLen {
-			return fmt.Errorf("location.%s exceeds %d characters", region.name, maxRegionLen)
-		}
-		if strings.Contains(region.value, illegalPathRune) {
-			return fmt.Errorf("location.%s contains illegal characters", region.name)
-		}
-	}
-	return nil
 }

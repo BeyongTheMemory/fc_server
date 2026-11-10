@@ -10,7 +10,7 @@ var (
 	leaderboardHide bool
 )
 
-// Init 注入配置项:关卡数上报上限(修为不设数值上限,仅限位数,见 vo.MaxCultivationDigits),
+// Init 注入配置项:关卡数上报上限(修为位数上限见 vo.SetMaxCultivationDigits),
 // 以及是否隐藏排行榜(fetch_rank 返回 hidden=true 且不返回任何榜单)。
 func Init(maxStageLimit int64, hideLeaderboard bool) {
 	if maxStageLimit > 0 {

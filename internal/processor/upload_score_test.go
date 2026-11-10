@@ -35,6 +35,7 @@ type fakeStorage struct {
 	gotUser       *vo.UserInfo
 	gotScore      vo.Score
 	gotUserId     string
+	gotRefs       []repository.BoardRef
 	gotIP         string
 }
 
@@ -48,7 +49,7 @@ func (f *fakeStorage) CountMembers(_ context.Context, refs []repository.BoardRef
 }
 
 func (f *fakeStorage) GetBoards(_ context.Context, refs []repository.BoardRef, userId string, _ int) ([]*entity.RankResult, error) {
-	f.gotUserId = userId
+	f.gotUserId, f.gotRefs = userId, refs
 	if f.boardsErr != nil {
 		return nil, f.boardsErr
 	}
@@ -75,6 +76,9 @@ const (
 	testNickname = "阿甘"
 )
 
+// testLocation testUserID 已解析保存的地区;unnamedUser 没有地区。
+var testLocation = personvo.Location{Province: "浙江省", City: "杭州市"}
+
 // setupPlayers 初始化 person 应用:testUserID 已授权昵称,unnamedUser 未授权资料。
 func setupPlayers(t *testing.T) *persontest.Players {
 	t.Helper()
@@ -97,6 +101,9 @@ func setupPerson(t *testing.T) (*persontest.Players, *persontest.Friends) {
 	}
 	if _, err := players.UpdateProfile(ctx, testUserID, personvo.Profile{Nickname: testNickname}, 2); err != nil {
 		t.Fatalf("seed profile: %v", err)
+	}
+	if _, err := players.SetLocation(ctx, testUserID, testLocation, 3); err != nil {
+		t.Fatalf("seed location: %v", err)
 	}
 	return players, friends
 }
@@ -128,10 +135,9 @@ func validUploadReq() *dto.UploadScoreRequest {
 func validUploadReqFor(user string) *dto.UploadScoreRequest {
 	return &dto.UploadScoreRequest{
 		RunId:            newRun(user),
-		Location:         &dto.LocationDto{Province: "浙江省", City: "杭州市", District: "西湖区"},
 		Stage:            12,
-		StageCultivation: json.RawMessage(`3400`),
-		TotalCultivation: json.RawMessage(`"98000"`),
+		StageCultivation: "3400",
+		TotalCultivation: "98000",
 	}
 }
 
@@ -145,21 +151,19 @@ func TestUploadScoreValidationErrors(t *testing.T) {
 	}{
 		{"zero stage", func(r *dto.UploadScoreRequest) { r.Stage = 0 }},
 		{"stage above max", func(r *dto.UploadScoreRequest) { r.Stage = 100_001 }},
-		{"missing stage cultivation", func(r *dto.UploadScoreRequest) { r.StageCultivation = nil }},
-		{"null total", func(r *dto.UploadScoreRequest) { r.TotalCultivation = json.RawMessage(`null`) }},
-		{"negative stage cultivation", func(r *dto.UploadScoreRequest) { r.StageCultivation = json.RawMessage(`-1`) }},
-		{"negative string", func(r *dto.UploadScoreRequest) { r.TotalCultivation = json.RawMessage(`"-5"`) }},
-		{"fraction number", func(r *dto.UploadScoreRequest) { r.StageCultivation = json.RawMessage(`1.5`) }},
-		{"fraction string", func(r *dto.UploadScoreRequest) { r.StageCultivation = json.RawMessage(`"1.5"`) }},
-		{"number exponent", func(r *dto.UploadScoreRequest) { r.TotalCultivation = json.RawMessage(`1e21`) }},
-		{"unsafe json number", func(r *dto.UploadScoreRequest) { r.TotalCultivation = json.RawMessage(`9007199254740992`) }},
-		{"bool", func(r *dto.UploadScoreRequest) { r.TotalCultivation = json.RawMessage(`true`) }},
+		{"missing stage cultivation", func(r *dto.UploadScoreRequest) { r.StageCultivation = "" }},
+		{"negative", func(r *dto.UploadScoreRequest) { r.TotalCultivation = "-5" }},
+		{"plus sign", func(r *dto.UploadScoreRequest) { r.TotalCultivation = "+98000" }},
+		{"fraction", func(r *dto.UploadScoreRequest) { r.StageCultivation = "1.5" }},
+		{"js scientific notation", func(r *dto.UploadScoreRequest) { r.TotalCultivation = "9.31009731811524e+23" }},
+		{"exponent", func(r *dto.UploadScoreRequest) { r.TotalCultivation = "1e21" }},
+		{"leading zero", func(r *dto.UploadScoreRequest) { r.StageCultivation = "03400" }},
+		{"whitespace", func(r *dto.UploadScoreRequest) { r.TotalCultivation = " 98000" }},
+		{"fullwidth digits", func(r *dto.UploadScoreRequest) { r.TotalCultivation = "９８０００" }},
 		{"too many digits", func(r *dto.UploadScoreRequest) {
-			r.TotalCultivation = json.RawMessage(`"` + strings.Repeat("9", 321) + `"`)
+			r.TotalCultivation = strings.Repeat("9", vo.DefaultCultivationDigits+1)
 		}},
-		{"total below last", func(r *dto.UploadScoreRequest) { r.TotalCultivation = json.RawMessage(`"3399"`) }},
-		{"province with pipe", func(r *dto.UploadScoreRequest) { r.Location.Province = "浙|江" }},
-		{"region too long", func(r *dto.UploadScoreRequest) { r.Location.City = strings.Repeat("市", 33) }},
+		{"total below last", func(r *dto.UploadScoreRequest) { r.TotalCultivation = "3399" }},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -175,40 +179,46 @@ func TestUploadScoreValidationErrors(t *testing.T) {
 	}
 	// 修为为 0 合法
 	req := validUploadReq()
-	req.StageCultivation, req.TotalCultivation = json.RawMessage(`0`), json.RawMessage(`"0"`)
+	req.StageCultivation, req.TotalCultivation = "0", "0"
 	if _, err := UploadScore(context.Background(), testUserID, "203.0.113.9", req); err != nil {
 		t.Errorf("zero cultivation should be valid: %v", err)
 	}
 }
 
-func TestUploadScoreBigCultivationFormats(t *testing.T) {
-	tests := []struct {
-		name        string
-		last, total string
-		wantLast    vo.Cultivation
-		wantTotal   vo.Cultivation
-	}{
-		{"safe json integer", `9007199254740991`, `9007199254740991`, "9007199254740991", "9007199254740991"},
-		{"decimal string beyond int64", `"931009731811524"`, `"123456789012345678901234567890"`,
-			"931009731811524", "123456789012345678901234567890"},
-		{"js scientific notation", `"9.31009731811524e+23"`, `"1.2345678901234567e+25"`,
-			vo.Cultivation("931009731811524" + strings.Repeat("0", 9)), vo.Cultivation("12345678901234567" + strings.Repeat("0", 9))},
-		{"leading zeros normalized", `"000123"`, `"0123"`, "123", "123"},
+func TestUploadScoreKeepsBigCultivationExact(t *testing.T) {
+	maxDigits := "1" + strings.Repeat("0", vo.DefaultCultivationDigits-1)
+	tests := []struct{ last, total string }{
+		{"9007199254740992", "9007199254740993"}, // 2^53 相邻值
+		{"931009731811524", "123456789012345678901234567890"},
+		{"9223372036854775808", "18446744073709551616"}, // 超过 int64 / uint64
+		{"1", maxDigits},
 	}
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
+		t.Run(tt.total[:8], func(t *testing.T) {
 			fake := &fakeStorage{uploadUpdated: true}
 			initRank(fake)
 			setupPlayers(t)
 			req := validUploadReq()
-			req.StageCultivation, req.TotalCultivation = json.RawMessage(tt.last), json.RawMessage(tt.total)
+			req.StageCultivation, req.TotalCultivation = tt.last, tt.total
 			if _, err := UploadScore(context.Background(), testUserID, "203.0.113.9", req); err != nil {
 				t.Fatalf("unexpected err: %v", err)
 			}
-			if fake.gotScore.StageCultivation != tt.wantLast || fake.gotScore.TotalCultivation != tt.wantTotal {
+			if string(fake.gotScore.StageCultivation) != tt.last || string(fake.gotScore.TotalCultivation) != tt.total {
 				t.Errorf("parsed = %+v", fake.gotScore)
 			}
 		})
+	}
+}
+
+func TestUploadScoreJSONRejectsNumericCultivation(t *testing.T) {
+	var req dto.UploadScoreRequest
+	for _, body := range []string{
+		`{"stage_cultivation":3400,"total_cultivation":"98000"}`,
+		`{"stage_cultivation":"3400","total_cultivation":9007199254740993}`,
+	} {
+		if err := json.Unmarshal([]byte(body), &req); err == nil {
+			t.Errorf("numeric cultivation must not decode: %s", body)
+		}
 	}
 }
 
@@ -227,7 +237,8 @@ func TestUploadScoreUsesAuthenticatedIdentityAndServerNickname(t *testing.T) {
 		t.Errorf("resp = %+v / best %+v", resp, resp.Best)
 	}
 	if fake.gotScore != (vo.Score{Stage: 12, StageCultivation: "3400", TotalCultivation: "98000"}) ||
-		fake.gotUser.UserId != testUserID || fake.gotUser.UserName != testNickname || fake.gotLocation.Province != "浙江省" ||
+		fake.gotUser.UserId != testUserID || fake.gotUser.UserName != testNickname ||
+		*fake.gotLocation != (vo.Location{Province: "浙江省", City: "杭州市"}) ||
 		fake.gotIP != "203.0.113.9" {
 		t.Errorf("storage received: score=%+v user=%+v loc=%+v", fake.gotScore, fake.gotUser, fake.gotLocation)
 	}
@@ -245,17 +256,40 @@ func TestUploadScoreUnnamedPlayerUsesDefaultNickname(t *testing.T) {
 	}
 }
 
-func TestUploadScoreWithoutLocationIsAllowed(t *testing.T) {
+func TestUploadScoreWithoutSavedLocationOnlyEntersGlobal(t *testing.T) {
 	fake := &fakeStorage{uploadUpdated: true}
 	initRank(fake)
 	setupPlayers(t)
-	req := validUploadReq()
-	req.Location = nil
-	if _, err := UploadScore(context.Background(), testUserID, "203.0.113.9", req); err != nil {
+	if _, err := UploadScore(context.Background(), unnamedUser, "203.0.113.9", validUploadReqFor(unnamedUser)); err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
-	if fake.gotLocation.Province != "" {
+	if *fake.gotLocation != (vo.Location{}) {
 		t.Errorf("location = %+v, want empty", fake.gotLocation)
+	}
+}
+
+func TestUploadScoreFollowsLatestSavedLocation(t *testing.T) {
+	fake := &fakeStorage{uploadUpdated: true}
+	initRank(fake)
+	players := setupPlayers(t)
+	ctx := context.Background()
+	if _, err := players.SetLocation(ctx, testUserID, personvo.Location{Province: "北京市", City: "北京市"}, 10); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := UploadScore(ctx, testUserID, "203.0.113.9", validUploadReq()); err != nil {
+		t.Fatal(err)
+	}
+	if *fake.gotLocation != (vo.Location{Province: "北京市", City: "北京市"}) {
+		t.Errorf("location = %+v, want the re-resolved one", fake.gotLocation)
+	}
+	if _, err := players.ClearLocation(ctx, testUserID, 11); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := UploadScore(ctx, testUserID, "203.0.113.9", validUploadReq()); err != nil {
+		t.Fatal(err)
+	}
+	if *fake.gotLocation != (vo.Location{}) {
+		t.Errorf("location after clear = %+v, want empty", fake.gotLocation)
 	}
 }
 

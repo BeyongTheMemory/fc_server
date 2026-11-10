@@ -1,65 +1,138 @@
-# 004 HTTP 增量契约
+# HTTP API Contract: 大数修为与自动地区榜（004）
 
-日期：2026-10-31，待实现。保留 002 的 Bearer、响应 `{code,msg,data}`、请求体限制与错误脱敏约定。
+**Status**: 已在 fc_server 实现（2026-11-10）。项目尚未上线，本契约**不保留任何旧行为兼容**：没有 v1/v2 双路由，没有数据迁移；旧的客户端 location、科学计数法、JSON 数字修为、区县榜全部移除。
 
-## 大数版本：POST /v2/upload_score、POST /v2/fetch_rank
+## 1. Common rules
 
-显式新路径避免破坏现有数值客户端；002 路径继续服务兼容范围的数据。新上传请求：
+- Content-Type: application/json; charset=utf-8.
+- 成功：HTTP 200，`{code:200,msg:"",data:<payload>}`；错误：HTTP 状态与 body.code 相同，data 为 null。
+- 受保护接口需要 `Authorization: Bearer <token>`，身份只取自 token。
+- `/users/*` 与 `/location/*` 响应 `Cache-Control: no-store`。
+- 请求体上限 16 KiB，超出 413。
+- 错误码：
+  - 400 JSON 格式错误、字段缺失/非法、修为不是规范十进制字符串或超过位数上限。
+  - 401 token 缺失、过期或无效（含玩家记录不存在）。
+  - 409 同一 run_id 提交不同成绩（被拒绝的重试没有任何副作用）。
+  - 413 请求体过大。
+  - 422 坐标无法解析为受支持的省份（海外、海域、无省级行政区）。
+  - 429 超出每个玩家的地区解析限频。
+  - 502 地图服务失败或返回不可用的数据。
+  - 503 地图服务繁忙（全局每秒/每日额度用完，或供应商返回超并发/超日配额），或未配置地图服务（`LOCATION_API_KEY` 为空），或依赖不可用。繁忙时 msg 为 `location service is busy, retry later`。
+  - 504 地图服务超时。
+- 5xx 文案固定，不回显供应商响应、URL、密钥或坐标。请求日志不记录请求体。
 
-```json
-{"stage":39,"stage_cultivation":"9007199254740993","total_cultivation":"19007199254740993"}
-```
+## 2. Scores
 
-可选 profile 与 002 相同；不接受客户端 location 指定榜区，使用当前认证玩家保存的标准省市，未设置则不参与地榜。
+### POST /upload_score
 
-`ScoreV2 = {stage: number, stage_cultivation: string, total_cultivation: string}`。
+需要 token 和本局 `POST /runs/start` 签发的 run_id（票据所有权、过期、最短耗时、重复提交、profile 语义不变，见 specs/005）。
 
-- v2 请求严格只接受规范十进制字符串（含小数、指数的字符串也不接受），规则和位数上限见 spec。
-- 成功上传 `data = {updated: boolean, best: ScoreV2}`。
-- v2 查询请求 `{}`，响应保持 `{global,region,friend}`，每类 `all/month/week`。Board 的 scope/address/address_level/window/self_rank、列表 rank/user_id/user_name/avatar_url/create_time 均不变；所有两项修为均改为 string，self_score 未上榜为 null。
-- 关卡/排序优先级/时间窗口/地区回退/好友30天TTL保持 002 语义。
-- 旧数值上传必须是精确安全整数，校验后转换到统一新内部模型，不走另一套排名系统。
-- 旧数值查询或上传的 best 如需返回任一超过 Number.MAX_SAFE_INTEGER 的修为，返回 HTTP/code 409、固定 msg `score format upgrade required`，data=null。不得返回取整近似值；新版客户端转 v2 后解决。兼容适配器需在产生副作用前判断可返回性，避免写成功却返回升级错误；不得修改历史精确值以迎合旧协议。
-- 400 非法输入/超长；401 无效登录；429 限流；503 依赖不可用。校验错误全请求无记分/资料更新副作用。
+Request:
 
-## POST /location/resolve
+~~~json
+{
+  "run_id": "ticket-from-runs-start",
+  "stage": 39,
+  "stage_cultivation": "9007199254740993",
+  "total_cultivation": "19007199254740993",
+  "profile": {"nickname": "道友", "avatar_url": "https://thirdwx.qlogo.cn/example/132"}
+}
+~~~
 
-需要 Bearer。前端获得定位用途授权后调用 `wx.getFuzzyLocation({type:'gcj02'})`，仅上传该次返回值：
+Rules:
 
-```json
+- `stage`：JSON 整数，范围 [1, MAX_STAGE]。
+- `stage_cultivation`、`total_cultivation`：必填 JSON **字符串**，匹配 `0|[1-9][0-9]*`。不接受 JSON 数字、正负号、空白、前导零、小数、科学计数法、全角数字。
+- 每项最多 `MAX_CULTIVATION_DIGITS` 位（默认 1024，可配 16～4096）。
+- `total_cultivation` ≥ `stage_cultivation`（精确十进制比较）。
+- 请求**不带地区**；即使带了 `location` 也被忽略。成绩进入哪个地区榜由玩家已保存的服务端地区决定（§4）。
+- 任一字段非法则整个请求 400，不改资料、不消耗票据、不记分。
+- 相同 run_id + 相同成绩重试返回原结果；相同 run_id + 不同成绩 409。
+
+Success data:
+
+~~~json
+{"updated":true,"best":{"stage":39,"stage_cultivation":"9007199254740993","total_cultivation":"19007199254740993"}}
+~~~
+
+### POST /fetch_rank
+
+需要 token。请求体 `{}`，内容被忽略（不接受客户端地区）。
+
+Response：`hidden`、`global`、`region`、`friend`；每个可用类别含 `all`/`month`/`week` 三个窗口，不可用为 null。
+
+- `region` 按玩家已保存的省市计算；没有保存地区时为 null，天榜与人榜照常返回。
+- 每个窗口独立判断：该城市人数 ≥ `REGION_MIN_PLAYERS`（默认 10）用城市榜（`scope:"city"`、`address:"杭州市"`、`address_level:2`），否则用省榜（`scope:"province"`、`address:"浙江省"`、`address_level:1`）。只有省份没有城市时直接用省榜。
+- 隐藏开关、好友榜、榜单长度、同分排序、窗口边界不变。
+- `score_meta_list[*]` 与 `self_score` 中的修为都是规范十进制字符串，服务端不经过浮点。
+
+## 3. Precision and storage invariants
+
+- 修为内部是规范十进制字符串，比较为“先比位数，再逐字节比较”。
+- Redis 榜单 ZSET 的 score 恒为 0，排序完全由成员字符串的字节序决定：
+  `stage(10 位) + len(stage_cultivation)(4 位) + stage_cultivation + len(total_cultivation)(4 位) + total_cultivation + (9999999999 - achieved_at)(10 位) + ":" + user_id`。
+  依次为关卡降序、本关修为降序、整局修为降序、先达成者在前。Lua 只做字节比较，不用 `tonumber` 处理修为。
+- MySQL `user_best_score` 仅做异步备份/恢复：修为列 `VARCHAR(4096)`，`score_key VARCHAR(8210)`，不建 score_key 索引。
+- 旧格式 Redis 榜单与旧 MySQL 表结构**不做迁移**；部署本版本前清空 `lb:*` 并重建相关表（见 plan.md）。
+
+## 4. Location APIs
+
+### POST /location/resolve
+
+需要 token。玩家主动开启地区榜位置用途授权后，客户端调用 `wx.getFuzzyLocation({type:'gcj02'})`，把坐标提交给服务端。
+
+Request:
+
+~~~json
 {"latitude":30.2,"longitude":120.1,"coordinate_type":"gcj02"}
-```
+~~~
 
-上例只是契约示例，联调不能用它代替玩家实际定位。
+Rules:
 
-- latitude/longitude 必须为有限 JSON number，范围分别 [-90,90]/[-180,180]；coordinate_type 必填且仅支持 gcj02/wgs84。不得省略坐标系后猜测，不自行传入供应商 URL/key。
-- 后端正确转换或指定坐标系，调用配置的逆地址服务，返回并保存标准地区。
+- `latitude` ∈ [-90,90]、`longitude` ∈ [-180,180]，必须是 JSON 数字。
+- `coordinate_type` 必填，`"gcj02"` 或 `"wgs84"`（服务端把 wgs84 转换为 gcj02 后再查询）。
+- 地图服务为腾讯位置服务逆地址解析，地址与密钥只在服务端配置，客户端无法选择。
+- 只接受中国境内（nation_code 156）且有省级行政区的结果；保存标准省、市。直辖市的省市同名；没有地级市的位置（如省直辖县级市）只保存省份。不保存区县。
+- 解析失败、超时、不受支持的区域或供应商数据异常都**不覆盖**已保存的有效地区。
+- 已保存地区在 `LOCATION_REFRESH_INTERVAL`（默认 24 小时）内视为有效：期内再次调用直接返回已保存的地区和原 `resolved_at`，不请求地图服务、不计入下面的限流。玩家清除地区后下一次调用立即重新解析。
+- 限流（只对真正请求地图服务的调用计数，均在 Redis 中，多实例共享）：
+  - 每个玩家默认每 24 小时最多 5 次（`LOCATION_RESOLVE_LIMIT`/`LOCATION_RESOLVE_WINDOW`），超出 429。
+  - 全局每秒最多 `LOCATION_QPS` 次（默认 5，对应腾讯 Key 并发配额）；名额用完时服务端最多等待约 1 秒抢下一秒的名额，仍没有则 503。
+  - 全局每日（北京时间）最多 `LOCATION_DAILY_LIMIT` 次（默认 6000，对应 Key 日配额），用完 503，次日恢复。
+  - 地图请求总超时默认 3 秒（`LOCATION_HTTP_TIMEOUT`）。
+- 坐标只作为本次请求输入：不落库、不缓存、不写日志、不出现在错误或响应里。
 
-成功：
+Success data（解析结果对该账号所有设备共享）:
 
-```json
-{"code":200,"msg":"","data":{"location":{"province":"浙江省","city":"杭州市","district":""},"resolved_at":1793400000}}
-```
+~~~json
+{"location":{"province":"浙江省","city":"杭州市"},"resolved_at":1793400000}
+~~~
 
-- province 非空为可用结果，city 无法确定时允许空、只参加省榜；district 统一为空，当前需求无需保存区县。直辖市省市字段按同一行政规范固定，不能制造两套榜。
-- 默认每玩家每分钟最多 5 次（配置可调），上游总超时默认 3 秒。成功结果保存于玩家资料独立地区字段，与昵称头像分开；同一账号多设备复用。
-- 失败不覆盖已有有效地区。未配置供应商 503 `location service unavailable`；超时504；上游失败502；海外/无可支持省份422 `region unavailable`；非法参数400；限流429。
-- 不向客户端返回原始坐标、供应商详情、密钥。缓存只按玩家保存解析结果；不缓存带原始坐标的请求体。
+`resolved_at` 为 Unix 秒。
 
-## GET /users/me/location 与 POST /users/me/location/clear
+### GET /users/me/location
 
-均需 Bearer。GET 返回 `{location: {province,city,district} | null, resolved_at: number | null}`，不返回坐标。clear 请求 `{}`，返回 data=null，幂等删除保存地区，不删历史成绩，不撤销微信侧授权。
+需要 token。返回已保存地区，格式同上；没有地区时：
 
-客户端只在微信定位仍授权时使用已存地区；主动撤权后清理，不自动回填。冷启动最多一次刷新定位，有效缓存期间切 tab 不重复定位。定位失败可保留最近有效地区并显示相应提示，用户可重新尝试。
+~~~json
+{"location":null,"resolved_at":null}
+~~~
 
-## 与现有路由过渡
+### POST /users/me/location/clear
 
-- `/fetch_rank` 与 `/upload_score` 省略 location 时也默认使用服务端已保存地区，保证当前前端在接上 resolve 后查询/参榜一致。
-- v1 显式 location 暂按旧契约保留仅用于旧客户端兼容；v2 不允许手填地区。这不等于可靠反作弊：客户端坐标本身也可以伪造。
-- 新地区字段纳入玩家持久化备份、版本更新和恢复，勿把单次 resolve 当成游戏成绩事件。
+需要 token。幂等清除省、市与解析时间，返回 `data=null`。不删除成绩、资料、会话、好友，不撤销微信授权。之后的成绩只进入天榜与人榜。
 
-## 回归样例
+## 5. Ownership and ranking semantics
 
-- 0、9、10、9007199254740991、9007199254740992、9007199254740993、9223372036854775808、100位、1024位边界；1025位拒绝。
-- 同关卡相邻大数、相同本关不同累计、不同关卡相反修为；总/月/周三类榜同样排序。
-- 未定位 null、城市人数9/10的回退、仅省份、地区切换后新上传、清除授权、供应商超时、海外422；所有失败保留全服/好友可用。
+- 地区属于玩家记录，与昵称头像独立：登录刷新、`PATCH /users/me/profile`、上传成绩时的 `profile` 都不会改变地区。
+- Redis 是在线数据源；地区随玩家资料的 revision/dirty 机制备份到 MySQL `player_profile`（`province`、`city`、`location_at`），`REBUILD_PLAYER_FROM_DB` 时恢复。
+- 同一玩家的 `/upload_score` 与 `/fetch_rank` 读取同一份服务端地区。
+- 地区变化只影响之后的查询与之后**刷新纪录**的成绩；不会把历史最好成绩复制到新地区。玩家刷新纪录时，旧纪录从原地区榜移除，新纪录进入当时的地区榜（“上报时地区”语义）。
+
+## 6. Client integration notes
+
+- 已授权模糊定位时，可在进入排行榜前自动调用 `/location/resolve`。服务端 24 小时内不会重复请求地图服务，前端重复调用是安全的；为省一次 wx.getFuzzyLocation，也可以只在地区为空或 `resolved_at` 超过 1 天时调用。
+- 429/503 不需要立即重试，下次进入排行榜时再试即可。
+- 拒绝授权、422、502/503/504 时：不填虚构城市，地榜显示空态与“开启地区榜/重试”入口；天榜、人榜、单机不受影响。
+- 玩家撤回位置用途时调用 `/users/me/location/clear`。
+- 修为必须由客户端精确整数计分得到；不要用 `String(Number)` 生成超过 `Number.MAX_SAFE_INTEGER` 的值。展示时按位数格式化，比较时先比长度再比字典序，不要转 Number。

@@ -16,7 +16,7 @@ import (
 )
 
 // luaUploadBest 原子完成一次成绩上报:
-//   - 每个窗口都写全国榜({base}global,天榜)与省/市/区三级地区榜,成员编码见 encodeMember;
+//   - 每个窗口都写全国榜({base}global,天榜)与省/市两级地区榜,成员编码见 encodeMember;
 //   - 总榜:只升不降(比较成绩编码 skey,见 scoreKey,依次比较关卡、最后一关修为、修为总数);
 //     刷新纪录时把旧成员从旧地区榜移除、
 //     写入新成员、更新元数据并标脏;未刷新时仅在昵称变化时刷新昵称(并标脏,使 MySQL 侧跟进);
@@ -31,23 +31,20 @@ const luaUploadBest = `
 local userKey, dirtyKey, wUserKey, mUserKey = KEYS[1], KEYS[2], KEYS[3], KEYS[4]
 local uid, name = ARGV[1], ARGV[2]
 local ts = ARGV[6]
-local prov, city, dist = ARGV[7], ARGV[8], ARGV[9]
-local markDirty = ARGV[10]
-local wWin, mWin = ARGV[11], ARGV[12]
-local wTTL, mTTL = tonumber(ARGV[13]), tonumber(ARGV[14])
-local member = ARGV[15]
-local skey = ARGV[16]
-local ip = ARGV[17]
+local prov, city = ARGV[7], ARGV[8]
+local markDirty = ARGV[9]
+local wWin, mWin = ARGV[10], ARGV[11]
+local wTTL, mTTL = tonumber(ARGV[12]), tonumber(ARGV[13])
+local member = ARGV[14]
+local skey = ARGV[15]
+local ip = ARGV[16]
 
-local function boardKeys(base, p, c, d)
+local function boardKeys(base, p, c)
   local ks = {base .. 'global'}
   if p ~= '' then
     ks[#ks+1] = base .. 'prov:' .. p
     if c ~= '' then
       ks[#ks+1] = base .. 'city:' .. p .. '|' .. c
-      if d ~= '' then
-        ks[#ks+1] = base .. 'dist:' .. p .. '|' .. c .. '|' .. d
-      end
     end
   end
   return ks
@@ -74,20 +71,20 @@ local function better(key)
 end
 
 local function replaceEntry(uKey, base, ttl)
-  local old = redis.call('HMGET', uKey, 'member', 'prov', 'city', 'dist')
+  local old = redis.call('HMGET', uKey, 'member', 'prov', 'city')
   if old[1] then
-    for _, k in ipairs(boardKeys(base, old[2] or '', old[3] or '', old[4] or '')) do
+    for _, k in ipairs(boardKeys(base, old[2] or '', old[3] or '')) do
       redis.call('ZREM', k, old[1])
     end
   end
-  for _, k in ipairs(boardKeys(base, prov, city, dist)) do
+  for _, k in ipairs(boardKeys(base, prov, city)) do
     redis.call('ZADD', k, 0, member)
     if ttl then
       redis.call('EXPIRE', k, ttl)
     end
   end
   redis.call('HSET', uKey, 'name', name, 'stage', ARGV[3], 'scult', ARGV[4], 'tcult', ARGV[5],
-    'skey', skey, 'achieved_at', ts, 'member', member, 'prov', prov, 'city', city, 'dist', dist, 'ip', ip)
+    'skey', skey, 'achieved_at', ts, 'member', member, 'prov', prov, 'city', city, 'ip', ip)
 end
 
 local function updateWindow(uKey, base, win, ttl)
@@ -193,7 +190,7 @@ func (r *RankRedisStorage) uploadBest(ctx context.Context, location *vo.Location
 		strconv.FormatInt(score.Stage, 10),
 		score.StageCultivation.String(),
 		score.TotalCultivation.String(),
-		achievedAt, loc.Province, loc.City, loc.District, dirtyFlag,
+		achievedAt, loc.Province, loc.City, dirtyFlag,
 		wWin, mWin, weekTTLSeconds, monthTTLSeconds,
 		encodeMember(score, achievedAt, user.UserId),
 		scoreKey(score),
@@ -246,8 +243,6 @@ func boardKey(ref repository.BoardRef, wc windowContext) (string, string) {
 		return provKeyIn(wc.base, loc.Province), loc.Province
 	case vo.City:
 		return cityKeyIn(wc.base, loc.Province, loc.City), loc.City
-	case vo.District:
-		return distKeyIn(wc.base, loc.Province, loc.City, loc.District), loc.District
 	default:
 		return "", ""
 	}
@@ -458,7 +453,6 @@ type UserBest struct {
 	ClientIP   string // 创下该成绩的上报来源 IP
 	Province   string
 	City       string
-	District   string
 }
 
 // PopDirty 原子取走至多 n 个待同步玩家 ID;脏集为空时返回空切片。
@@ -506,14 +500,13 @@ func (r *RankRedisStorage) GetUserBest(ctx context.Context, userId string) (*Use
 		ClientIP:   m["ip"],
 		Province:   m["prov"],
 		City:       m["city"],
-		District:   m["dist"],
 	}, true, nil
 }
 
 // RestoreBest 用于从 MySQL 重建:保留原达成时间、不标脏、不生成窗口榜
 // (周/月榜不持久化,R12),幂等只升不降。
 func (r *RankRedisStorage) RestoreBest(ctx context.Context, ub *UserBest) error {
-	loc := &vo.Location{Province: ub.Province, City: ub.City, District: ub.District}
+	loc := &vo.Location{Province: ub.Province, City: ub.City}
 	user := &vo.UserInfo{UserId: ub.UserId, UserName: ub.UserName}
 	_, _, err := r.uploadBest(ctx, loc, user, ub.Score, ub.ClientIP, ub.AchievedAt, "", "", false)
 	return err

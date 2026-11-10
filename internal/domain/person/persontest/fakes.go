@@ -135,6 +135,62 @@ func (p *Players) UpdateProfile(_ context.Context, userID string, profile vo.Pro
 	return &clone, nil
 }
 
+func (p *Players) SetLocation(_ context.Context, userID string, location vo.Location, now int64) (*entity.Person, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.Err != nil {
+		return nil, p.Err
+	}
+	cur, ok := p.Data[userID]
+	if !ok {
+		return nil, repository.ErrPlayerNotFound
+	}
+	cur.Location, cur.LocationResolvedAt, cur.UpdatedTime = location, now, now
+	cur.Revision++
+	p.Updates++
+	clone := *cur
+	return &clone, nil
+}
+
+func (p *Players) ClearLocation(_ context.Context, userID string, now int64) (*entity.Person, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.Err != nil {
+		return nil, p.Err
+	}
+	cur, ok := p.Data[userID]
+	if !ok {
+		return nil, repository.ErrPlayerNotFound
+	}
+	if !cur.Location.IsZero() || cur.LocationResolvedAt != 0 {
+		cur.Location, cur.LocationResolvedAt, cur.UpdatedTime = vo.Location{}, 0, now
+		cur.Revision++
+		p.Updates++
+	}
+	clone := *cur
+	return &clone, nil
+}
+
+// FakeLocationResolver 返回预置地区或错误,并记录调用次数。
+type FakeLocationResolver struct {
+	mu       sync.Mutex
+	Location vo.Location
+	Err      error
+	Calls    int
+	Last     provider.Coordinate
+}
+
+func (f *FakeLocationResolver) Resolve(_ context.Context, coord provider.Coordinate) (vo.Location, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.Calls++
+	f.Last = coord
+	if f.Err != nil {
+		return vo.Location{}, f.Err
+	}
+	return f.Location, nil
+}
+
 // Sessions 内存会话存储;过期由调用方传入的 ttl 与 Now 判定。
 type Sessions struct {
 	mu   sync.Mutex

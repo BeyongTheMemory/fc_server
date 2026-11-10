@@ -61,6 +61,38 @@ func TestPlayerSyncRoundBacksUpAndAcks(t *testing.T) {
 	}
 }
 
+func TestPlayerSyncBacksUpLocation(t *testing.T) {
+	ps, storage, db := newTestPlayerSyncer(t)
+	ctx := context.Background()
+	uid := entity.PlayerID("wx_app", "o-loc")
+	if _, err := storage.UpsertOnLogin(ctx, uid, "wx_app", "o-loc", 100); err != nil {
+		t.Fatalf("seed login: %v", err)
+	}
+	if _, err := storage.SetLocation(ctx, uid, vo.Location{Province: "浙江省", City: "杭州市"}, 120); err != nil {
+		t.Fatalf("set location: %v", err)
+	}
+	ps.syncRound(ctx)
+	readLoc := func() (string, string, int64, int64) {
+		var prov, city string
+		var at, rev int64
+		if err := db.QueryRowContext(ctx, "SELECT province, city, location_at, revision FROM player_profile WHERE user_id = ?", uid).
+			Scan(&prov, &city, &at, &rev); err != nil {
+			t.Fatalf("read location: %v", err)
+		}
+		return prov, city, at, rev
+	}
+	if prov, city, at, rev := readLoc(); prov != "浙江省" || city != "杭州市" || at != 120 || rev != 2 {
+		t.Errorf("backup = %s/%s/%d/%d", prov, city, at, rev)
+	}
+	if _, err := storage.ClearLocation(ctx, uid, 130); err != nil {
+		t.Fatalf("clear: %v", err)
+	}
+	ps.syncRound(ctx)
+	if prov, city, at, rev := readLoc(); prov != "" || city != "" || at != 0 || rev != 3 {
+		t.Errorf("backup after clear = %s/%s/%d/%d", prov, city, at, rev)
+	}
+}
+
 func TestPlayerSyncFailureKeepsDirty(t *testing.T) {
 	ps, storage, db := newTestPlayerSyncer(t)
 	ctx := context.Background()
@@ -92,7 +124,7 @@ func TestPlayerUpsertRejectsOlderRevision(t *testing.T) {
 	ctx := context.Background()
 	exec := func(nick string, rev int64) {
 		t.Helper()
-		if _, err := db.ExecContext(ctx, upsertPlayerSQL, "wx_x", "wx_app", "o-x", nick, "", 1, 1, 1, rev); err != nil {
+		if _, err := db.ExecContext(ctx, upsertPlayerSQL, "wx_x", "wx_app", "o-x", nick, "", 1, 1, 1, rev, "", "", 0); err != nil {
 			t.Fatalf("upsert: %v", err)
 		}
 	}
@@ -110,7 +142,8 @@ func TestPlayerUpsertRejectsOlderRevision(t *testing.T) {
 func TestPlayerRebuildFromDBKeepsRevision(t *testing.T) {
 	ps, storage, db := newTestPlayerSyncer(t)
 	ctx := context.Background()
-	if _, err := db.ExecContext(ctx, upsertPlayerSQL, "wx_r", "wx_app", "o-r", "备份", "https://a.com/r", 10, 20, 15, 7); err != nil {
+	if _, err := db.ExecContext(ctx, upsertPlayerSQL, "wx_r", "wx_app", "o-r", "备份", "https://a.com/r", 10, 20, 15, 7,
+		"北京市", "北京市", 18); err != nil {
 		t.Fatalf("seed mysql: %v", err)
 	}
 	n, err := ps.RebuildFromDB(ctx)
@@ -118,7 +151,8 @@ func TestPlayerRebuildFromDBKeepsRevision(t *testing.T) {
 		t.Fatalf("RebuildFromDB = %d, %v; want 1", n, err)
 	}
 	p, err := storage.Get(ctx, "wx_r")
-	if err != nil || p.Revision != 7 || p.Profile.Nickname != "备份" || p.OpenID != "o-r" {
+	if err != nil || p.Revision != 7 || p.Profile.Nickname != "备份" || p.OpenID != "o-r" ||
+		p.Location != (vo.Location{Province: "北京市", City: "北京市"}) || p.LocationResolvedAt != 18 {
 		t.Fatalf("restored = (%+v, %v)", p, err)
 	}
 	if entries, _, _ := storage.ScanDirty(ctx, 0, 10); len(entries) != 0 {

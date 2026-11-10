@@ -7,11 +7,14 @@ import (
 	"fc_server/internal/config"
 	achievementimpl "fc_server/internal/domain/achievement/application/impl"
 	personimpl "fc_server/internal/domain/person/application/impl"
+	"fc_server/internal/domain/person/provider"
 	"fc_server/internal/domain/rank/application/impl"
+	rankvo "fc_server/internal/domain/rank/entity/vo"
 	recordimpl "fc_server/internal/domain/record/application/impl"
 	runimpl "fc_server/internal/domain/run/application/impl"
 	"fc_server/internal/infrastructure/repository_impl"
 	ranksync "fc_server/internal/infrastructure/sync"
+	"fc_server/internal/infrastructure/tencentmap"
 	"fc_server/internal/infrastructure/wechat"
 	"fc_server/internal/processor"
 	"fc_server/internal/util"
@@ -46,6 +49,16 @@ func Init(cfg *config.Config) *App {
 		panic("Invalid config: " + err.Error())
 	}
 
+	if err := rankvo.SetMaxCultivationDigits(cfg.MaxCultivationDigits); err != nil {
+		panic("Invalid config: " + err.Error())
+	}
+	var locationResolver provider.LocationResolver
+	if cfg.LocationAPIKey != "" {
+		locationResolver = tencentmap.NewClient(cfg.LocationAPIKey, cfg.LocationAPISK, cfg.LocationHTTPTimeout)
+	} else {
+		util.Logger().Warn("LOCATION_API_KEY not set: POST /location/resolve returns 503 and region boards stay empty")
+	}
+
 	repository_impl.Init(cfg)
 	storage := repository_impl.GetRankRedisStorage()
 	impl.Init(storage, cfg.RankLimit, cfg.RegionMinPlayers)
@@ -66,6 +79,13 @@ func Init(cfg *config.Config) *App {
 			LoginRateWindow: cfg.LoginRateWindow,
 			FriendTTL:       30 * 24 * time.Hour,
 			MaxFriends:      1000,
+
+			LocationResolver:        locationResolver,
+			LocationRateLimit:       cfg.LocationResolveLimit,
+			LocationRateWindow:      cfg.LocationResolveWindow,
+			LocationQPS:             cfg.LocationQPS,
+			LocationDailyLimit:      cfg.LocationDailyLimit,
+			LocationRefreshInterval: cfg.LocationRefreshInterval,
 		},
 	)
 

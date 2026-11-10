@@ -1,51 +1,54 @@
 package vo
 
 import (
-	"errors"
 	"fmt"
-	"regexp"
 	"strconv"
-	"strings"
 )
 
-// MaxCultivationDigits 修为最多的十进制位数。覆盖 JavaScript Number.MAX_VALUE(309 位),
-// 也受排行榜编码中 3 位长度前缀的约束(≤999)。
-const MaxCultivationDigits = 320
+// 修为位数上限(specs/004):默认 1024,可由 MAX_CULTIVATION_DIGITS 在 [MinCultivationDigitsLimit,
+// MaxCultivationDigitsLimit] 内配置。上限受排行榜成员编码中 4 位长度前缀约束(≤9999)。
+const (
+	DefaultCultivationDigits  = 1024
+	MinCultivationDigitsLimit = 16
+	MaxCultivationDigitsLimit = 4096
+)
 
-// Cultivation 非负整数修为,任意大小,以规范十进制字符串保存:只含数字、无前导零,零为 "0"。
+var maxCultivationDigits = DefaultCultivationDigits
+
+// SetMaxCultivationDigits 启动时注入位数上限;越界时保持原值并返回错误。
+func SetMaxCultivationDigits(n int) error {
+	if n < MinCultivationDigitsLimit || n > MaxCultivationDigitsLimit {
+		return fmt.Errorf("max cultivation digits must be between %d and %d", MinCultivationDigitsLimit, MaxCultivationDigitsLimit)
+	}
+	maxCultivationDigits = n
+	return nil
+}
+
+// MaxCultivationDigits 当前生效的修为位数上限。
+func MaxCultivationDigits() int { return maxCultivationDigits }
+
+// Cultivation 非负整数修为,以规范十进制字符串保存:`0` 或 `[1-9][0-9]*`。
 // 不使用 int64/float64:大罗无尽模式的修为会超过 int64 与 JavaScript 安全整数范围。
 type Cultivation string
 
-var sciPattern = regexp.MustCompile(`^([0-9]+)(?:\.([0-9]+))?[eE]\+?([0-9]+)$`)
-
-// ParseCultivation 接受纯数字("123456")或 JavaScript Number 转字符串产生的科学计数法
-// ("9.31e+23"),规范化为纯数字。值必须是整数:科学计数法的小数位不能多于指数。
+// ParseCultivation 只接受规范十进制:无符号、空白、前导零、小数点、指数或非 ASCII 数字,
+// 位数不超过 MaxCultivationDigits()。
 func ParseCultivation(s string) (Cultivation, error) {
 	if s == "" {
-		return "", errors.New("is empty")
+		return "", fmt.Errorf("is empty")
 	}
-	digits := s
-	if m := sciPattern.FindStringSubmatch(s); m != nil {
-		exp, err := strconv.Atoi(m[3])
-		if err != nil || exp > MaxCultivationDigits {
-			return "", fmt.Errorf("exceeds %d digits", MaxCultivationDigits)
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return "", fmt.Errorf("must be a non-negative decimal integer string")
 		}
-		frac := m[2]
-		if len(frac) > exp {
-			return "", errors.New("must be an integer")
-		}
-		digits = m[1] + frac + strings.Repeat("0", exp-len(frac))
-	} else if strings.Trim(s, "0123456789") != "" {
-		return "", errors.New("must be a non-negative integer in decimal")
 	}
-	digits = strings.TrimLeft(digits, "0")
-	if digits == "" {
-		digits = "0"
+	if len(s) > 1 && s[0] == '0' {
+		return "", fmt.Errorf("must not have leading zeros")
 	}
-	if len(digits) > MaxCultivationDigits {
-		return "", fmt.Errorf("exceeds %d digits", MaxCultivationDigits)
+	if len(s) > maxCultivationDigits {
+		return "", fmt.Errorf("exceeds %d digits", maxCultivationDigits)
 	}
-	return Cultivation(digits), nil
+	return Cultivation(s), nil
 }
 
 // CultivationFromInt 由非负 int64 构造(内部与测试使用)。

@@ -1,40 +1,33 @@
 package dto
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
 
 	"fc_server/internal/domain/rank/entity/vo"
 )
 
-// maxJSONSafeInteger JavaScript Number.MAX_SAFE_INTEGER;超过它的修为必须以字符串传输。
-const maxJSONSafeInteger = 9_007_199_254_740_991
-
 // UploadScoreRequest POST /upload_score,需要 `Authorization: Bearer <token>`。
 //
 //	{"run_id":"<POST /runs/start 返回的 run_id>",
-//	 "location":{"province":"浙江省","city":"杭州市","district":"西湖区"},
-//	 "stage":38,"stage_cultivation":"931009731811524","total_cultivation":"1.2345678901234567e+21",
+//	 "stage":39,"stage_cultivation":"9007199254740993","total_cultivation":"19007199254740993",
 //	 "profile":{"nickname":"阿甘","avatar_url":"https://thirdwx.qlogo.cn/.../132"}}
 //
 // 排名规则:先比到达的关卡数(stage),相同再比最后一关修为(stage_cultivation),
 // 再相同比整局修为总数(total_cultivation),仍相同则先达成者在前。
 // 每个榜只保留玩家的最好一局:新成绩按上述规则更好才会替换(总榜、本月、本周各自比较)。
 //
-// 修为数值协议(大罗无尽模式的修为可超过 JavaScript 安全整数与 int64):
-//   - stage_cultivation、total_cultivation 以十进制**字符串**传输,值为非负整数,不限大小
-//     (最多 320 位,覆盖 Number.MAX_VALUE)。服务端精确比较,不做浮点换算。
-//   - 前端推荐写法:`String(Math.floor(x))`。x < 1e21 时得到纯数字;x ≥ 1e21 时 JavaScript 输出
-//     科学计数法(如 "9.31009731811524e+23"),服务端按其表示的整数值规范化,两种形式都接受。
-//     Number 本身只有约 17 位有效数字,超过 2^53 的修为在前端已是近似值;服务端如实保存其整数值。
-//   - 兼容:修为也可以是 JSON 整数,但仅限 ≤ 9007199254740991(Number.MAX_SAFE_INTEGER)。
-//     更大的值必须用字符串,否则 400,避免 JSON 数字在传输中被静默舍入。
-//   - 不接受负数、小数、NaN/Infinity;x 不是有限数时不要上报。
-//   - 响应中的修为一律是规范化后的纯数字字符串(无前导零)。展示时可 `Number(s)` 换算为近似值
-//     再格式化为万/亿;比较两个成绩请先比字符串长度再比字典序,不要转成 Number 比较。
+// 修为数值协议(specs/004,大罗无尽模式的修为可超过 JavaScript 安全整数与 int64):
+//   - stage_cultivation、total_cultivation 必须是 JSON **字符串**,规范十进制非负整数:`0` 或 `[1-9][0-9]*`。
+//     不接受 JSON 数字、正负号、空白、前导零、小数、科学计数法、全角数字;最多 MAX_CULTIVATION_DIGITS 位
+//     (默认 1024)。服务端逐位精确比较,不做浮点换算。
+//   - 不要用 String(Number) 生成超过 Number.MAX_SAFE_INTEGER 的值(已失真,且 ≥1e21 会变成科学计数法);
+//     超过安全整数的修为须由客户端精确整数计分得到。
+//   - 响应中的修为一律是规范十进制字符串。展示时可按位数格式化为万/亿;比较两个成绩先比字符串长度
+//     再比字典序,不要转成 Number 比较。
+//
+// 地区:请求不带地区。服务端使用当前玩家通过 POST /location/resolve 保存的省市;没有地区时
+// 成绩只进入天榜与人榜。地区变化只影响之后刷新的纪录,不会把历史成绩复制进新地区。
 //
 // 对局票(防刷分):
 //   - run_id 必填,来自本局开局时的 POST /runs/start;只能由领票的玩家使用,过期或不存在返回 400。
@@ -49,16 +42,14 @@ const maxJSONSafeInteger = 9_007_199_254_740_991
 //   - 玩家身份只取自 token,请求里不传 user_id;token 失效(401)时重新 wx.login 登录后重试一次。
 //   - profile 可选,见 ProfileDto:玩家已授权头像昵称时带上,服务端先保存资料再记分;
 //     玩家拒绝或尚未授权时省略,服务端沿用已保存的资料(从未授权则榜单显示“无名”与默认头像)。
-//   - 任一字段不合法时整个请求返回 400,不记分、不改资料,修正后重试。
+//   - 任一字段不合法时整个请求返回 400,不记分、不改资料、不消耗对局票,修正后重试。
 //   - 重复上传同一局是安全的(updated=false,不会产生新纪录)。
-//   - location 规则见 LocationDto。
 type UploadScoreRequest struct {
-	RunId            string          `json:"run_id"`
-	Location         *LocationDto    `json:"location"`
-	Stage            int64           `json:"stage"`
-	StageCultivation json.RawMessage `json:"stage_cultivation"`
-	TotalCultivation json.RawMessage `json:"total_cultivation"`
-	Profile          *ProfileDto     `json:"profile"`
+	RunId            string      `json:"run_id"`
+	Stage            int64       `json:"stage"`
+	StageCultivation string      `json:"stage_cultivation"`
+	TotalCultivation string      `json:"total_cultivation"`
+	Profile          *ProfileDto `json:"profile"`
 
 	score vo.Score
 }
@@ -71,19 +62,16 @@ func (r *UploadScoreRequest) Validate(maxStage int64) error {
 	if err := validateRunID(r.RunId); err != nil {
 		return err
 	}
-	if err := r.Location.Validate(); err != nil {
-		return err
-	}
 	if r.Stage < 1 || r.Stage > maxStage {
 		return fmt.Errorf("stage must be between 1 and %d", maxStage)
 	}
-	last, err := parseCultivationField("stage_cultivation", r.StageCultivation)
+	last, err := vo.ParseCultivation(r.StageCultivation)
 	if err != nil {
-		return err
+		return fmt.Errorf("stage_cultivation %s", err.Error())
 	}
-	total, err := parseCultivationField("total_cultivation", r.TotalCultivation)
+	total, err := vo.ParseCultivation(r.TotalCultivation)
 	if err != nil {
-		return err
+		return fmt.Errorf("total_cultivation %s", err.Error())
 	}
 	if total.Compare(last) < 0 {
 		return errors.New("total_cultivation must not be less than stage_cultivation")
@@ -94,34 +82,6 @@ func (r *UploadScoreRequest) Validate(maxStage int64) error {
 
 func (r *UploadScoreRequest) ToScore() vo.Score {
 	return r.score
-}
-
-// parseCultivationField 接受十进制字符串(含 JS 科学计数法)或不超过安全整数的 JSON 整数。
-func parseCultivationField(name string, raw json.RawMessage) (vo.Cultivation, error) {
-	raw = bytes.TrimSpace(raw)
-	if len(raw) == 0 || string(raw) == "null" {
-		return "", fmt.Errorf("%s is required", name)
-	}
-	var s string
-	if raw[0] == '"' {
-		if err := json.Unmarshal(raw, &s); err != nil {
-			return "", fmt.Errorf("%s must be a decimal string", name)
-		}
-	} else {
-		n, err := strconv.ParseUint(string(raw), 10, 64)
-		if err != nil {
-			return "", fmt.Errorf("%s must be a non-negative integer or a decimal string", name)
-		}
-		if n > maxJSONSafeInteger {
-			return "", fmt.Errorf("%s exceeds %d, send it as a decimal string", name, uint64(maxJSONSafeInteger))
-		}
-		s = string(raw)
-	}
-	c, err := vo.ParseCultivation(s)
-	if err != nil {
-		return "", fmt.Errorf("%s %s", name, err.Error())
-	}
-	return c, nil
 }
 
 // UploadScoreResponse updated 表示本局刷新了历史最好成绩;best 为当前历史最好成绩。

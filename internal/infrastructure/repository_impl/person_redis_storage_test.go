@@ -3,6 +3,7 @@ package repository_impl
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -136,6 +137,63 @@ func TestUpdateProfileRevisionAndDirty(t *testing.T) {
 	}
 }
 
+func TestPlayerLocationSetClearAndPreserve(t *testing.T) {
+	s := newTestPlayerStorage(t)
+	ctx := context.Background()
+	uid := entity.PlayerID(testApp, testOpenID)
+	if _, err := s.UpsertOnLogin(ctx, uid, testApp, testOpenID, 1); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	loc := vo.Location{Province: "浙江省", City: "杭州市"}
+	p, err := s.SetLocation(ctx, uid, loc, 40)
+	if err != nil || p.Location != loc || p.LocationResolvedAt != 40 || p.Revision != 2 {
+		t.Fatalf("SetLocation = (%+v, %v)", p, err)
+	}
+	if rev := s.client.HGet(ctx, keyPlayerDirty, uid).Val(); rev != "2" {
+		t.Errorf("dirty revision = %q, want 2", rev)
+	}
+	// 资料更新与重新登录不影响地区;地区更新不影响资料
+	if p, _ = s.UpdateProfile(ctx, uid, vo.Profile{Nickname: "阿甘"}, 50); p.Location != loc {
+		t.Errorf("profile update changed location: %+v", p.Location)
+	}
+	if p, _ = s.UpsertOnLogin(ctx, uid, testApp, testOpenID, 60); p.Location != loc || p.LocationResolvedAt != 40 {
+		t.Errorf("login changed location: %+v", p)
+	}
+	if p, _ = s.SetLocation(ctx, uid, vo.Location{Province: "北京市", City: "北京市"}, 70); p.Profile.Nickname != "阿甘" {
+		t.Errorf("location update changed profile: %+v", p.Profile)
+	}
+
+	rev := p.Revision
+	p, err = s.ClearLocation(ctx, uid, 80)
+	if err != nil || !p.Location.IsZero() || p.LocationResolvedAt != 0 || p.Revision != rev+1 {
+		t.Fatalf("ClearLocation = (%+v, %v)", p, err)
+	}
+	// 再次清除幂等:不递增 revision、不标脏
+	_ = s.client.HDel(ctx, keyPlayerDirty, uid).Err()
+	if p, err = s.ClearLocation(ctx, uid, 90); err != nil || p.Revision != rev+1 {
+		t.Errorf("repeat clear = (%+v, %v)", p, err)
+	}
+	if s.client.HExists(ctx, keyPlayerDirty, uid).Val() {
+		t.Error("idempotent clear must not mark dirty")
+	}
+
+	for _, f := range []func() error{
+		func() error { _, err := s.SetLocation(ctx, "wx_missing", loc, 1); return err },
+		func() error { _, err := s.ClearLocation(ctx, "wx_missing", 1); return err },
+	} {
+		if err := f(); !errors.Is(err, repository.ErrPlayerNotFound) {
+			t.Errorf("missing player err = %v", err)
+		}
+	}
+	// 只在 Redis 中保存省市与解析时间
+	fields := s.client.HKeys(ctx, playerKey(uid)).Val()
+	for _, f := range fields {
+		if strings.Contains(f, "lat") || strings.Contains(f, "lng") || strings.Contains(f, "coord") {
+			t.Errorf("player hash stores coordinate field %q", f)
+		}
+	}
+}
+
 func TestAckDirtyKeepsNewerRevision(t *testing.T) {
 	s := newTestPlayerStorage(t)
 	ctx := context.Background()
@@ -174,13 +232,15 @@ func TestRestorePlayerRespectsRevision(t *testing.T) {
 		ID: "wx_restored", AppID: testApp, OpenID: "o-r",
 		Profile:     vo.Profile{Nickname: "备份", AvatarURL: "https://a.com/b"},
 		CreatedTime: 10, LastLoginTime: 20, UpdatedTime: 15, Revision: 5,
+		Location: vo.Location{Province: "浙江省", City: "杭州市"}, LocationResolvedAt: 12,
 	}
 	ok, err := s.Restore(ctx, backup)
 	if err != nil || !ok {
 		t.Fatalf("Restore = (%v, %v)", ok, err)
 	}
 	p, err := s.Get(ctx, "wx_restored")
-	if err != nil || p.Profile != backup.Profile || p.Revision != 5 || p.CreatedTime != 10 {
+	if err != nil || p.Profile != backup.Profile || p.Revision != 5 || p.CreatedTime != 10 ||
+		p.Location != backup.Location || p.LocationResolvedAt != 12 {
 		t.Fatalf("restored = (%+v, %v)", p, err)
 	}
 	if s.client.HExists(ctx, keyPlayerDirty, "wx_restored").Val() {

@@ -6,35 +6,51 @@ import (
 )
 
 func TestParseCultivation(t *testing.T) {
-	ok := map[string]string{
-		"0":                     "0",
-		"000":                   "0",
-		"007":                   "7",
-		"123456":                "123456",
-		"931009731811524000000": "931009731811524000000",
-		// JavaScript String(x) 对 ≥1e21 的整数输出科学计数法
-		"1e+21":                   "1" + strings.Repeat("0", 21),
-		"9.31009731811524e+23":    "931009731811524" + strings.Repeat("0", 9),
-		"1.5E3":                   "1500",
-		"2e5":                     "200000",
-		"1.7976931348623157e+308": "17976931348623157" + strings.Repeat("0", 292),
-	}
-	for in, want := range ok {
+	for _, in := range []string{
+		"0", "9", "10", "123456", "9007199254740992", "9007199254740993",
+		"9223372036854775808", // > int64
+		strings.Repeat("9", DefaultCultivationDigits),
+	} {
 		got, err := ParseCultivation(in)
-		if err != nil || string(got) != want {
-			t.Errorf("ParseCultivation(%q) = (%q, %v), want %q", in, got, err, want)
+		if err != nil || string(got) != in {
+			t.Errorf("ParseCultivation(%q) = (%q, %v), want unchanged", in, got, err)
 		}
 	}
 	for _, bad := range []string{
-		"", "-1", "1.5", "12a", " 12", "1e", "1.23e1", "+5", "0x10", "1e-3",
-		strings.Repeat("9", MaxCultivationDigits+1), "1e320", "1e999999999999",
+		"", "00", "007", "-1", "+5", "1.5", "1e3", "1e+21", "9.31e+23", "12a", " 12", "12 ", "0x10",
+		"１２", // 全角数字
+		strings.Repeat("9", DefaultCultivationDigits+1),
 	} {
 		if got, err := ParseCultivation(bad); err == nil {
 			t.Errorf("ParseCultivation(%q) = %q, want error", bad, got)
 		}
 	}
-	if _, err := ParseCultivation(strings.Repeat("9", MaxCultivationDigits)); err != nil {
-		t.Errorf("max digits should be accepted: %v", err)
+}
+
+func TestSetMaxCultivationDigits(t *testing.T) {
+	defer func() { _ = SetMaxCultivationDigits(DefaultCultivationDigits) }()
+	for _, bad := range []int{0, MinCultivationDigitsLimit - 1, MaxCultivationDigitsLimit + 1} {
+		if err := SetMaxCultivationDigits(bad); err == nil {
+			t.Errorf("SetMaxCultivationDigits(%d) should fail", bad)
+		}
+	}
+	if MaxCultivationDigits() != DefaultCultivationDigits {
+		t.Fatal("invalid limit must not change the current value")
+	}
+	if err := SetMaxCultivationDigits(MinCultivationDigitsLimit); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseCultivation(strings.Repeat("9", MinCultivationDigitsLimit)); err != nil {
+		t.Errorf("value at limit rejected: %v", err)
+	}
+	if _, err := ParseCultivation(strings.Repeat("9", MinCultivationDigitsLimit+1)); err == nil {
+		t.Error("value above limit accepted")
+	}
+	if err := SetMaxCultivationDigits(MaxCultivationDigitsLimit); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseCultivation("1" + strings.Repeat("0", MaxCultivationDigitsLimit-1)); err != nil {
+		t.Errorf("4096-digit value rejected: %v", err)
 	}
 }
 
@@ -47,6 +63,7 @@ func TestCultivationCompare(t *testing.T) {
 		{"100", "99", 1},
 		{"12345", "12345", 0},
 		{"12346", "12345", 1},
+		{"9007199254740993", "9007199254740992", 1},
 		{"", "0", 0},
 		{Cultivation("1" + strings.Repeat("0", 300)), Cultivation("9" + strings.Repeat("9", 299)), 1},
 	}

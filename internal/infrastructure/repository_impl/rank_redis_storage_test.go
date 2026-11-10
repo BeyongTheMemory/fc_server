@@ -32,7 +32,7 @@ func newTestStorage(t *testing.T) *RankRedisStorage {
 }
 
 var (
-	locFull = &vo.Location{Province: "浙江省", City: "杭州市", District: "西湖区"}
+	locFull = &vo.Location{Province: "浙江省", City: "杭州市"}
 	userA   = &vo.UserInfo{UserId: "u_a", UserName: "阿甘"}
 )
 
@@ -97,8 +97,8 @@ func TestUploadBestOnlyImproves(t *testing.T) {
 		}
 	}
 
-	// 全国榜与三级地区榜各只有一条(不因多次上传膨胀),成员编码为最新最好成绩
-	for _, key := range []string{"lb:global", "lb:prov:浙江省", "lb:city:浙江省|杭州市", "lb:dist:浙江省|杭州市|西湖区"} {
+	// 全国榜与省市两级地区榜各只有一条(不因多次上传膨胀),成员编码为最新最好成绩
+	for _, key := range []string{"lb:global", "lb:prov:浙江省", "lb:city:浙江省|杭州市"} {
 		ms := s.Client().ZRange(ctx, key, 0, -1).Val()
 		if len(ms) != 1 {
 			t.Fatalf("%s members = %v, want 1", key, ms)
@@ -121,7 +121,7 @@ func TestUploadBestHugeValuesStayExact(t *testing.T) {
 	s := newTestStorage(t)
 	ctx := context.Background()
 	// 远超 int64 与 2^53 的修为(大罗无尽模式)
-	huge := big(MaxEncodableStage, "17976931348623157"+strings.Repeat("0", 292), "9"+strings.Repeat("9", 318))
+	huge := big(MaxEncodableStage, "17976931348623157"+strings.Repeat("0", 1000), "9"+strings.Repeat("9", vo.DefaultCultivationDigits-1))
 	if _, best := mustUpload(t, s, locFull, userA, huge); best != huge {
 		t.Fatalf("best = %+v, want exact %+v", best, huge)
 	}
@@ -131,7 +131,7 @@ func TestUploadBestHugeValuesStayExact(t *testing.T) {
 	}
 	// 末位只大 1 也能比较出来
 	better := huge
-	better.StageCultivation = vo.Cultivation("17976931348623157" + strings.Repeat("0", 291) + "1")
+	better.StageCultivation = vo.Cultivation("17976931348623157" + strings.Repeat("0", 999) + "1")
 	if updated, _ := mustUpload(t, s, locFull, userA, better); !updated {
 		t.Error("an improvement in the last digit must be detected")
 	}
@@ -175,7 +175,7 @@ func TestBoardOrderAcrossDigitLengths(t *testing.T) {
 func TestRegionMoveRemovesOldEntries(t *testing.T) {
 	s := newTestStorage(t)
 	mustUpload(t, s, locFull, userA, sc(1, 0, 0))
-	mustUpload(t, s, &vo.Location{Province: "上海市", City: "上海市", District: "浦东新区"}, userA, sc(2, 0, 0))
+	mustUpload(t, s, &vo.Location{Province: "上海市", City: "上海市"}, userA, sc(2, 0, 0))
 
 	if ids := membersOf(t, s, "lb:prov:浙江省"); len(ids) != 0 {
 		t.Errorf("old province board = %v, want empty", ids)
@@ -370,7 +370,7 @@ func TestRestoreBestKeepsTimeSkipsDirtyAndWindows(t *testing.T) {
 	s := newTestStorage(t)
 	ctx := context.Background()
 	ub := &UserBest{UserId: "u_r", UserName: "恢复者", Score: sc(7, 70, 700), AchievedAt: 1700000000,
-		Province: "浙江省", City: "杭州市", District: "西湖区"}
+		Province: "浙江省", City: "杭州市"}
 	for i := 0; i < 2; i++ { // 重放幂等
 		if err := s.RestoreBest(ctx, ub); err != nil {
 			t.Fatalf("RestoreBest: %v", err)
@@ -480,7 +480,7 @@ func TestWindowBestIndependentOfAllTime(t *testing.T) {
 func TestWindowRegionMoveCleansSameWindow(t *testing.T) {
 	s := newTestStorage(t)
 	ctx := context.Background()
-	locB := &vo.Location{Province: "上海市", City: "上海市", District: "浦东新区"}
+	locB := &vo.Location{Province: "上海市", City: "上海市"}
 	if _, _, err := s.uploadBest(ctx, locFull, userA, sc(1, 0, 0), "", 1700000000, "2026-W01", "2026-01", true); err != nil {
 		t.Fatalf("uploadBest: %v", err)
 	}

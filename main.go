@@ -175,6 +175,51 @@ func newRouter(cfg *config.Config) *gin.Engine {
 		handleSuccess(c, resp)
 	})
 
+	// GET /users/me/location:当前玩家保存的省市(dto.LocationResponse);POST /users/me/location/clear:
+	// 玩家撤回位置用途时幂等清除省市(data=null),之后的成绩只进天榜与人榜,历史成绩不删除。
+	users.GET("/me/location", func(c *gin.Context) {
+		id, ok := identity(c)
+		if !ok {
+			return
+		}
+		resp, err := processor.GetLocation(c.Request.Context(), id.UserID)
+		if err != nil {
+			handleError(c, err)
+			return
+		}
+		handleSuccess(c, resp)
+	})
+	users.POST("/me/location/clear", func(c *gin.Context) {
+		id, ok := identity(c)
+		if !ok {
+			return
+		}
+		if err := processor.ClearLocation(c.Request.Context(), id.UserID); err != nil {
+			handleError(c, err)
+			return
+		}
+		handleSuccess(c, nil)
+	})
+
+	// POST /location/resolve:玩家授权后提交 wx.getFuzzyLocation 的模糊坐标,服务端解析并保存省市,
+	// 决定地榜(dto.ResolveLocationRequest)。坐标不落库、不写日志;请求日志本身不记录请求体。
+	r.POST("/location/resolve", middleware.NoStore(), requireAuth, func(c *gin.Context) {
+		id, ok := identity(c)
+		if !ok {
+			return
+		}
+		request := &dto.ResolveLocationRequest{}
+		if !bindJSON(c, request) {
+			return
+		}
+		resp, err := processor.ResolveLocation(c.Request.Context(), id.UserID, request)
+		if err != nil {
+			handleError(c, err)
+			return
+		}
+		handleSuccess(c, resp)
+	})
+
 	// POST /friends/sync:提交 wx.getRelationFriendList 的加密数据,服务端解密并保存好友列表,
 	// 用于人榜(dto.FriendSyncRequest 中有完整的客户端集成步骤)。
 	r.POST("/friends/sync", middleware.NoStore(), requireAuth, func(c *gin.Context) {
@@ -194,18 +239,14 @@ func newRouter(cfg *config.Config) *gin.Engine {
 		handleSuccess(c, resp)
 	})
 
-	// POST /fetch_rank:天榜(全国)、地榜(城市/省份)、人榜(好友),各含总/月/周三个窗口,
-	// 成员带当前昵称与 avatar_url(dto.FetchRankListRequest / dto.ScoreMetaDto)。
+	// POST /fetch_rank:天榜(全国)、地榜(玩家保存的城市/省份)、人榜(好友),各含总/月/周三个窗口,
+	// 成员带当前昵称与 avatar_url(dto.FetchRankListResponse / dto.ScoreMetaDto)。请求体被忽略。
 	r.POST("/fetch_rank", requireAuth, func(c *gin.Context) {
 		id, ok := identity(c)
 		if !ok {
 			return
 		}
-		request := &dto.FetchRankListRequest{}
-		if !bindJSON(c, request) {
-			return
-		}
-		resp, err := processor.FetchRankList(c.Request.Context(), id.UserID, request)
+		resp, err := processor.FetchRankList(c.Request.Context(), id.UserID)
 		if err != nil {
 			handleError(c, err)
 			return

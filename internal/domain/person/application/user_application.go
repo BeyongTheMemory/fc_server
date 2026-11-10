@@ -6,6 +6,7 @@ import (
 
 	"fc_server/internal/domain/person/entity"
 	"fc_server/internal/domain/person/entity/vo"
+	"fc_server/internal/domain/person/provider"
 )
 
 // 应用层错误分类;微信上游错误见 provider 包。
@@ -35,6 +36,12 @@ type UserApplication interface {
 	SyncWechatFriends(ctx context.Context, userID, code, encryptedData, iv string) (int, error)
 	// GetFriendIDs 当前玩家的好友 user_id;尚未同步或已过期返回 nil(区别于空列表)。
 	GetFriendIDs(ctx context.Context, userID string) ([]string, error)
+	// ResolveLocation 用玩家授权后提交的模糊坐标解析并保存省市(按玩家限流)。
+	// 解析失败、超时或不受支持时返回错误且保留原有地区;坐标不落库、不写日志。
+	// 已保存地区仍在刷新间隔内时直接返回它,不调用地图服务、不计入限流。
+	ResolveLocation(ctx context.Context, userID string, coord provider.Coordinate) (*entity.Person, error)
+	// ClearLocation 清除已保存的省市(幂等),不影响历史成绩、资料、会话与好友。
+	ClearLocation(ctx context.Context, userID string) (*entity.Person, error)
 	// Logout 删除该 token 对应的会话,不影响其他设备。
 	Logout(ctx context.Context, token string) error
 }

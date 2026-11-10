@@ -361,3 +361,190 @@ func TestSyncWechatFriendsErrors(t *testing.T) {
 		t.Errorf("unknown player err = %v, want ErrUnauthenticated", err)
 	}
 }
+
+func newLocationFixture(t *testing.T) (*fixture, *persontest.FakeLocationResolver, string) {
+	t.Helper()
+	f := newFixture(t)
+	resolver := &persontest.FakeLocationResolver{Location: vo.Location{Province: "浙江省", City: "杭州市"}}
+	f.app.opts.LocationResolver = resolver
+	f.app.opts.LocationRateLimit = 2
+	f.app.opts.LocationRateWindow = time.Minute
+	f.app.opts.LocationQPS = 100
+	f.app.opts.LocationDailyLimit = 1000
+	f.app.sleep = func(context.Context, time.Duration) bool { return true }
+	return f, resolver, f.login(t, "code-a1").Player.ID
+}
+
+var testCoord = provider.Coordinate{Latitude: 30.2, Longitude: 120.1, Type: provider.CoordinateGCJ02}
+
+func TestResolveLocationSavesRegion(t *testing.T) {
+	f, resolver, uid := newLocationFixture(t)
+	ctx := context.Background()
+	p, err := f.app.ResolveLocation(ctx, uid, testCoord)
+	if err != nil || p.Location != (vo.Location{Province: "浙江省", City: "杭州市"}) || p.LocationResolvedAt != f.clock.Unix() {
+		t.Fatalf("ResolveLocation = (%+v, %v)", p, err)
+	}
+	if resolver.Last != testCoord {
+		t.Errorf("resolver got %+v", resolver.Last)
+	}
+
+	// 失败不覆盖已保存的地区
+	for _, e := range []error{provider.ErrLocationUnresolvable, provider.ErrUpstreamTimeout} {
+		resolver.Err = e
+		f.limiter.Counts = map[string]int{}
+		if _, err := f.app.ResolveLocation(ctx, uid, testCoord); !errors.Is(err, e) {
+			t.Errorf("err = %v, want %v", err, e)
+		}
+	}
+	resolver.Err = nil
+	// 供应商返回无省份或非法名称 → 不可解析,不保存
+	for _, bad := range []vo.Location{{City: "杭州市"}, {Province: "浙|江"}, {Province: strings.Repeat("省", 33)}} {
+		resolver.Location = bad
+		f.limiter.Counts = map[string]int{}
+		if _, err := f.app.ResolveLocation(ctx, uid, testCoord); !errors.Is(err, provider.ErrLocationUnresolvable) {
+			t.Errorf("bad location %+v err = %v", bad, err)
+		}
+	}
+	if saved, _ := f.players.Get(ctx, uid); saved.Location.City != "杭州市" {
+		t.Errorf("failed resolve replaced location: %+v", saved.Location)
+	}
+}
+
+func TestResolveLocationRateLimitAndUnavailable(t *testing.T) {
+	f, resolver, uid := newLocationFixture(t)
+	ctx := context.Background()
+	for i := 0; i < 2; i++ {
+		if _, err := f.app.ResolveLocation(ctx, uid, testCoord); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := f.app.ResolveLocation(ctx, uid, testCoord); !errors.Is(err, application.ErrTooManyAttempts) {
+		t.Errorf("third call err = %v, want ErrTooManyAttempts", err)
+	}
+	if resolver.Calls != 2 {
+		t.Errorf("rate-limited call reached provider: %d calls", resolver.Calls)
+	}
+	f.limiter.Err = errors.New("redis down")
+	if _, err := f.app.ResolveLocation(ctx, uid, testCoord); !errors.Is(err, application.ErrUnavailable) {
+		t.Errorf("limiter failure err = %v", err)
+	}
+	f.limiter.Err = nil
+	f.app.opts.LocationResolver = nil
+	if _, err := f.app.ResolveLocation(ctx, uid, testCoord); !errors.Is(err, application.ErrUnavailable) {
+		t.Errorf("unconfigured resolver err = %v", err)
+	}
+	f.app.opts.LocationResolver = resolver
+	f.limiter.Counts = map[string]int{}
+	if _, err := f.app.ResolveLocation(ctx, "wx_ghost", testCoord); !errors.Is(err, application.ErrUnauthenticated) {
+		t.Errorf("unknown player err = %v", err)
+	}
+}
+
+func TestClearLocationIsIdempotent(t *testing.T) {
+	f, _, uid := newLocationFixture(t)
+	ctx := context.Background()
+	if _, err := f.app.ResolveLocation(ctx, uid, testCoord); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		p, err := f.app.ClearLocation(ctx, uid)
+		if err != nil || !p.Location.IsZero() || p.LocationResolvedAt != 0 {
+			t.Fatalf("clear #%d = (%+v, %v)", i, p, err)
+		}
+	}
+	if _, err := f.app.ClearLocation(ctx, "wx_ghost"); !errors.Is(err, application.ErrUnauthenticated) {
+		t.Errorf("unknown player err = %v", err)
+	}
+}
+
+func TestResolveLocationReusesFreshLocation(t *testing.T) {
+	f, resolver, uid := newLocationFixture(t)
+	ctx := context.Background()
+	f.app.opts.LocationRefreshInterval = 24 * time.Hour
+	f.app.opts.LocationRateLimit = 10
+	first, err := f.app.ResolveLocation(ctx, uid, testCoord)
+	if err != nil || resolver.Calls != 1 {
+		t.Fatalf("first resolve = (%+v, %v), calls %d", first, err, resolver.Calls)
+	}
+	// 有效期内:直接返回已保存地区,不调用地图服务,不占每人限流
+	resolver.Location = vo.Location{Province: "北京市", City: "北京市"}
+	f.clock = f.clock.Add(23 * time.Hour)
+	for i := 0; i < 5; i++ {
+		p, err := f.app.ResolveLocation(ctx, uid, testCoord)
+		if err != nil || p.Location.City != "杭州市" || p.LocationResolvedAt != first.LocationResolvedAt {
+			t.Fatalf("fresh resolve #%d = (%+v, %v)", i, p, err)
+		}
+	}
+	if resolver.Calls != 1 || f.limiter.Counts[locationLimitKey+uid] != 1 {
+		t.Errorf("calls = %d, user limiter = %d; want 1 and 1", resolver.Calls, f.limiter.Counts[locationLimitKey+uid])
+	}
+	// 过期后重新解析
+	f.clock = f.clock.Add(time.Hour)
+	if p, err := f.app.ResolveLocation(ctx, uid, testCoord); err != nil || p.Location.City != "北京市" || resolver.Calls != 2 {
+		t.Errorf("expired resolve = (%+v, %v), calls %d", p, err, resolver.Calls)
+	}
+	// 清除后没有地区:下一次立即解析
+	if _, err := f.app.ClearLocation(ctx, uid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.app.ResolveLocation(ctx, uid, testCoord); err != nil || resolver.Calls != 3 {
+		t.Errorf("resolve after clear err = %v, calls %d", err, resolver.Calls)
+	}
+	if _, err := f.app.ResolveLocation(ctx, "wx_ghost", testCoord); !errors.Is(err, application.ErrUnauthenticated) {
+		t.Errorf("unknown player err = %v", err)
+	}
+}
+
+func TestResolveLocationGlobalBudget(t *testing.T) {
+	f, resolver, uid := newLocationFixture(t)
+	ctx := context.Background()
+	f.app.opts.LocationRateLimit = 100
+
+	// 每秒名额用完:等待重试若干次后返回繁忙,不调用地图服务
+	f.app.opts.LocationQPS = 1
+	sleeps := 0
+	f.app.sleep = func(context.Context, time.Duration) bool { sleeps++; return true }
+	if _, err := f.app.ResolveLocation(ctx, uid, testCoord); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.app.ResolveLocation(ctx, uid, testCoord); !errors.Is(err, provider.ErrLocationBusy) {
+		t.Errorf("qps exhausted err = %v, want ErrLocationBusy", err)
+	}
+	if sleeps != locationQPSRetries || resolver.Calls != 1 {
+		t.Errorf("sleeps = %d calls = %d, want %d retries and 1 provider call", sleeps, resolver.Calls, locationQPSRetries)
+	}
+	// 等待期间名额释放(下一秒)则继续调用
+	f.limiter.Counts[locationQPSKey] = 0
+	f.app.sleep = func(context.Context, time.Duration) bool { f.limiter.Counts[locationQPSKey] = 0; return true }
+	f.limiter.Counts[locationQPSKey] = 5
+	if _, err := f.app.ResolveLocation(ctx, uid, testCoord); err != nil {
+		t.Errorf("slot freed during wait, err = %v", err)
+	}
+	// ctx 结束时不再等待
+	f.app.sleep = func(context.Context, time.Duration) bool { return false }
+	f.limiter.Counts[locationQPSKey] = 5
+	if _, err := f.app.ResolveLocation(ctx, uid, testCoord); !errors.Is(err, provider.ErrLocationBusy) {
+		t.Errorf("canceled wait err = %v", err)
+	}
+
+	// 当日预算用完:繁忙,按北京时间日期计数
+	f.app.opts.LocationQPS = 1000
+	f.app.opts.LocationDailyLimit = 2
+	f.limiter.Counts = map[string]int{}
+	f.clock = time.Date(2026, 11, 10, 23, 30, 0, 0, time.UTC) // 北京时间 11-11 07:30
+	calls := resolver.Calls
+	for i := 0; i < 2; i++ {
+		if _, err := f.app.ResolveLocation(ctx, uid, testCoord); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := f.app.ResolveLocation(ctx, uid, testCoord); !errors.Is(err, provider.ErrLocationBusy) {
+		t.Errorf("daily exhausted err = %v", err)
+	}
+	if resolver.Calls != calls+2 {
+		t.Errorf("provider called %d times, want 2", resolver.Calls-calls)
+	}
+	if _, ok := f.limiter.Counts[locationDailyPrefix+"2026-11-11"]; !ok {
+		t.Errorf("daily key not in Beijing date: %v", f.limiter.Counts)
+	}
+}

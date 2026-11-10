@@ -230,3 +230,51 @@ func TestNoMySQLConfigDisablesBackup(t *testing.T) {
 		t.Errorf("MySQLDSN = %q, want empty (backup disabled)", dsn)
 	}
 }
+
+func TestLocationAndDigitsConfig(t *testing.T) {
+	cfg := Load()
+	if cfg.MaxCultivationDigits != 1024 || cfg.LocationAPIKey != "" || cfg.LocationHTTPTimeout != 3*time.Second ||
+		cfg.LocationResolveLimit != 5 || cfg.LocationResolveWindow != 24*time.Hour || cfg.LocationQPS != 5 || cfg.LocationDailyLimit != 6000 ||
+		cfg.LocationRefreshInterval != 24*time.Hour {
+		t.Errorf("defaults = digits %d key %q timeout %v limit %d window %v", cfg.MaxCultivationDigits, cfg.LocationAPIKey,
+			cfg.LocationHTTPTimeout, cfg.LocationResolveLimit, cfg.LocationResolveWindow)
+	}
+
+	t.Setenv("WECHAT_APP_ID", "wx")
+	t.Setenv("WECHAT_APP_SECRET", "s")
+	t.Setenv("MAX_CULTIVATION_DIGITS", "4096")
+	t.Setenv("LOCATION_API_KEY", " k ")
+	t.Setenv("LOCATION_API_SK", "sk")
+	t.Setenv("LOCATION_HTTP_TIMEOUT", "2s")
+	t.Setenv("LOCATION_RESOLVE_LIMIT", "3")
+	t.Setenv("LOCATION_RESOLVE_WINDOW", "30s")
+	cfg = Load()
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid config rejected: %v", err)
+	}
+	if cfg.MaxCultivationDigits != 4096 || cfg.LocationAPIKey != "k" || cfg.LocationAPISK != "sk" ||
+		cfg.LocationHTTPTimeout != 2*time.Second || cfg.LocationResolveLimit != 3 || cfg.LocationResolveWindow != 30*time.Second {
+		t.Errorf("overrides not applied: %+v", cfg)
+	}
+
+	for key, val := range map[string]string{
+		"MAX_CULTIVATION_DIGITS":    "15",
+		"LOCATION_HTTP_TIMEOUT":     "0s",
+		"LOCATION_RESOLVE_LIMIT":    "0",
+		"LOCATION_RESOLVE_WINDOW":   "10ms",
+		"LOCATION_QPS":              "0",
+		"LOCATION_DAILY_LIMIT":      "-1",
+		"LOCATION_REFRESH_INTERVAL": "-1h",
+	} {
+		t.Run(key, func(t *testing.T) {
+			t.Setenv(key, val)
+			if err := Load().Validate(); err == nil || !strings.Contains(err.Error(), key) {
+				t.Errorf("%s=%s: err = %v", key, val, err)
+			}
+		})
+	}
+	t.Setenv("MAX_CULTIVATION_DIGITS", "4097")
+	if err := Load().Validate(); err == nil {
+		t.Error("MAX_CULTIVATION_DIGITS above 4096 accepted")
+	}
+}

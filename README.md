@@ -54,7 +54,15 @@ go run .
 | `MYSQL_DSN` | (空) | 完整连接串,如 `user:pass@tcp(127.0.0.1:3306)/fc?charset=utf8mb4`,优先于 `MYSQL_ADDRESS` 等拆分变量;都没有时停用同步 |
 | `RANK_SYNC_INTERVAL` | `60s` | Redis→MySQL 同步周期(排行榜与玩家资料共用) |
 | `RANK_LIMIT` | `100` | 每级榜单长度 |
-| `MAX_STAGE` | `100000` | 上报关卡数上限(≤9999999999);修为不设数值上限,以十进制字符串传输,最多 320 位 |
+| `MAX_STAGE` | `100000` | 上报关卡数上限(≤9999999999) |
+| `MAX_CULTIVATION_DIGITS` | `1024` | 修为(规范十进制字符串)最多位数,16~4096 |
+| `LOCATION_API_KEY` | (空) | 腾讯位置服务 WebService Key,用于地榜逆地址解析;为空时 `POST /location/resolve` 返回 503,地榜为空,其余功能不受影响 |
+| `LOCATION_API_SK` | (空) | 可选的腾讯位置服务签名密钥(SK);配置后请求附加 `sig` |
+| `LOCATION_HTTP_TIMEOUT` | `3s` | 逆地址解析总超时 |
+| `LOCATION_RESOLVE_LIMIT` / `LOCATION_RESOLVE_WINDOW` | `5` / `24h` | 每个玩家的地区解析次数上限 |
+| `LOCATION_REFRESH_INTERVAL` | `24h` | 已保存地区的有效期:期内重复调用 `/location/resolve` 直接返回已保存地区,不请求地图服务、不计入限流;`0` 表示每次都解析 |
+| `LOCATION_QPS` | `5` | 全局(所有实例共享,存 Redis)每秒最多调用地图服务次数,对应腾讯 Key 的并发配额;名额用完时最多等 1 秒,仍无名额返回 503 |
+| `LOCATION_DAILY_LIMIT` | `6000` | 全局每日(北京时间)最多调用地图服务次数,对应 Key 的日配额;用完返回 503 |
 | `LEADERBOARD_HIDDEN` | `false` | `true` 时 `fetch_rank` 返回 `hidden:true` 且不返回任何榜单,前端隐藏整个排行榜(改后需重启) |
 | `REGION_MIN_PLAYERS` | `10` | 城市榜至少需要的人数,不足时地榜显示省份榜;`0` 表示总用城市榜 |
 | `REBUILD_RANK_FROM_DB` | `false` | `true` 时启动前从 MySQL 重建 Redis 榜单 |
@@ -123,18 +131,26 @@ curl -s -X POST localhost:8081/runs/start -H "Authorization: Bearer $TOKEN"
 ### POST /upload_score(需要 token)
 
 ```bash
-curl -s -X POST localhost:8081/upload_score -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"run_id":"<runs/start 返回>","location":{"province":"浙江省","city":"杭州市","district":"西湖区"},"stage":12,"stage_cultivation":"3400","total_cultivation":"98000","profile":{"nickname":"阿甘","avatar_url":"https://thirdwx.qlogo.cn/…/132"}}'
+curl -s -X POST localhost:8081/upload_score -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"run_id":"<runs/start 返回>","stage":12,"stage_cultivation":"3400","total_cultivation":"98000","profile":{"nickname":"阿甘","avatar_url":"https://thirdwx.qlogo.cn/…/132"}}'
 ```
 
-→ `{"code":200,"data":{"updated":true,"best":{"stage":12,"stage_cultivation":"3400","total_cultivation":"98000"}},"msg":""}`(仅刷新历史最好成绩时 `updated:true`)。玩家身份来自登录态;可选的 `profile` 是玩家授权后的微信昵称头像,会先保存到玩家资料再记分。
+→ `{"code":200,"data":{"updated":true,"best":{"stage":12,"stage_cultivation":"3400","total_cultivation":"98000"}},"msg":""}`(仅刷新历史最好成绩时 `updated:true`)。玩家身份与地区都来自服务端(地区见下方 `/location/resolve`);修为只接受规范十进制字符串(`0` 或 `[1-9][0-9]*`,最多 `MAX_CULTIVATION_DIGITS` 位);可选的 `profile` 是玩家授权后的微信昵称头像,会先保存到玩家资料再记分。
 
 ### POST /fetch_rank(需要 token)
 
 ```bash
-curl -s -X POST localhost:8081/fetch_rank -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"location":{"province":"浙江省","city":"杭州市","district":"西湖区"}}'
+curl -s -X POST localhost:8081/fetch_rank -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{}'
 ```
 
-→ `{"hidden":false,"global":{…},"region":{…},"friend":{…}}`(`hidden:true` 时前端隐藏整个排行榜):天榜、地榜(城市或省份,看 `scope`)、人榜,各含 `all`/`month`/`week` 三个窗口,每个榜前 100 名并带当前玩家的 `self_rank`/`self_score`;没有省份时 `region` 为 null,未同步好友时 `friend` 为 null。
+→ `{"hidden":false,"global":{…},"region":{…},"friend":{…}}`(`hidden:true` 时前端隐藏整个排行榜):天榜、地榜(城市或省份,看 `scope`)、人榜,各含 `all`/`month`/`week` 三个窗口,每个榜前 100 名并带当前玩家的 `self_rank`/`self_score`;地榜按玩家保存的省市,没有地区时 `region` 为 null,未同步好友时 `friend` 为 null。
+
+### POST /location/resolve、GET /users/me/location、POST /users/me/location/clear(需要 token)
+
+```bash
+curl -s -X POST localhost:8081/location/resolve -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"latitude":30.27,"longitude":120.15,"coordinate_type":"gcj02"}'
+```
+
+→ `{"code":200,"data":{"location":{"province":"浙江省","city":"杭州市"},"resolved_at":1793400000},"msg":""}`。玩家授权后用 `wx.getFuzzyLocation({type:'gcj02'})` 的坐标调用;服务端用腾讯位置服务解析并只保存省市,坐标不落库、不写日志。422 海外/无法确定省份,502/504 地图服务失败/超时,429 超出每人限频,503 地图服务繁忙(全局每秒/每日额度用完)或未配置 `LOCATION_API_KEY`;失败都保留原地区。`GET /users/me/location` 读取已保存地区(没有时 `location`、`resolved_at` 为 null);`POST /users/me/location/clear` 幂等清除,历史成绩不删除。见 [specs/004-big-score-auto-region](specs/004-big-score-auto-region/contracts/http-api.md)。
 
 ### POST /friends/sync(需要 token)
 
@@ -172,7 +188,7 @@ curl -s -X POST localhost:8081/upload_achievement -H "Authorization: Bearer $TOK
 
 → `{"code":200,"data":{"achievement_id":"daluo_10","newly_unlocked":true,"unlocked_at_ms":1793380000000},"msg":""}`。重复上传返回 `newly_unlocked:false` 与首次解锁时间,可安全重试。完整契约见 [specs/004](specs/004-achievement/contracts/http-api.md)。
 
-> 排行榜接口需要 token,地区放在顶层 `location`(不再有 `user_info`)。客户端接入要求见 [契约](specs/002-wechat-login/contracts/http-api.md) 与 `internal/processor/dto` 中各 DTO 的注释。
+> 排行榜接口需要 token,请求不带地区(地区由 `/location/resolve` 保存在服务端)。客户端接入要求见 [契约](specs/002-wechat-login/contracts/http-api.md) 与 `internal/processor/dto` 中各 DTO 的注释。
 
 ## 测试
 

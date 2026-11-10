@@ -1,38 +1,25 @@
 package dto
 
 import (
-	"errors"
-
 	"fc_server/internal/domain/person/entity"
 	rankentity "fc_server/internal/domain/rank/entity"
 )
 
-// FetchRankListRequest POST /fetch_rank,需要 `Authorization: Bearer <token>`。
-//
-//	{"location":{"province":"浙江省","city":"杭州市","district":"西湖区"}}
+// POST /fetch_rank,需要 `Authorization: Bearer <token>`,请求体为 {}(内容被忽略)。
 //
 // 一次返回三类榜单,每类含总榜(all)/本月(month)/本周(week)三个窗口:
 //   - global(天榜):全国所有玩家。
-//   - region(地榜):玩家所在城市;某个窗口里该城市人数少于 REGION_MIN_PLAYERS(默认 10)时,
-//     该窗口改为省份榜。看每个榜的 scope("city"/"province")与 address 决定标题,
-//     例如 "杭州市榜" / "浙江省榜"。没有上报省份时 region 为 null。
+//   - region(地榜):玩家通过 POST /location/resolve 保存的城市;某个窗口里该城市人数少于
+//     REGION_MIN_PLAYERS(默认 10)时,该窗口改为省份榜。看每个榜的 scope("city"/"province")与
+//     address 决定标题,例如 "杭州市榜" / "浙江省榜"。玩家没有保存地区时 region 为 null,
+//     客户端显示地榜空态(引导开启位置用途授权或重试解析)。
 //   - friend(人榜):自己与同玩互动好友,需先调用 POST /friends/sync;从未同步或同步已过期(30 天)
 //     时 friend 为 null,客户端应先同步再刷新;已同步但好友都没有成绩时只有自己。
 //
 // 客户端要求:
-//   - location 规则见 LocationDto;城市/省份变化后下次查询自动按新地区返回。
+//   - 地区只由服务端决定,请求里不传地区;重新解析或清除地区后,下次查询自动按新地区返回。
 //   - 三类榜单一起返回,切换 tab 不需要重复请求;返回结果可缓存几十秒,不要每帧请求。
 //   - 排名展示用 score_meta_list 中的 rank;自己的名次看 self_rank(0 = 未上榜)与 self_score。
-type FetchRankListRequest struct {
-	Location *LocationDto `json:"location"`
-}
-
-func (r *FetchRankListRequest) Validate() error {
-	if r == nil {
-		return errors.New("request body is required")
-	}
-	return r.Location.Validate()
-}
 
 // FetchRankListResponse hidden=true 时(服务端配置 LEADERBOARD_HIDDEN)三类榜单均为 null。
 //
@@ -80,7 +67,7 @@ type ScoreMetaDto struct {
 	UserName         string `json:"user_name"`
 	AvatarUrl        string `json:"avatar_url"`
 	Stage            int64  `json:"stage"`
-	StageCultivation string `json:"stage_cultivation"` // 十进制字符串,见 UploadScoreRequest 的数值协议
+	StageCultivation string `json:"stage_cultivation"` // 规范十进制字符串,见 UploadScoreRequest 的数值协议
 	TotalCultivation string `json:"total_cultivation"`
 	CreateTime       int64  `json:"create_time"` // 达成时间,Unix 秒
 }
