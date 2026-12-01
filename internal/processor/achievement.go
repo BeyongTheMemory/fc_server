@@ -20,3 +20,19 @@ func UploadAchievement(ctx context.Context, userID, clientIP string, req *dto.Up
 	}
 	return &dto.UploadAchievementResponse{AchievementId: a.AchievementID, NewlyUnlocked: created, UnlockedAtMs: a.UnlockedAtMs}, nil
 }
+
+// FetchAchievementStats 返回请求成就的全局解锁人数与达成率(每日快照)。
+func FetchAchievementStats(ctx context.Context, req *dto.AchievementStatsRequest) (*dto.AchievementStatsResponse, error) {
+	if err := req.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %s", ErrInvalidParam, err.Error())
+	}
+	res, err := impl.GetAchievementApplicationImpl().Stats(ctx, req.AchievementIds)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]dto.AchievementStatsItem, 0, len(res.Items))
+	for _, it := range res.Items {
+		items = append(items, dto.AchievementStatsItem{AchievementId: it.AchievementID, UnlockedPlayers: it.UnlockedPlayers, UnlockRatePct: it.UnlockRatePct})
+	}
+	return &dto.AchievementStatsResponse{TotalPlayers: res.TotalPlayers, Items: items}, nil
+}

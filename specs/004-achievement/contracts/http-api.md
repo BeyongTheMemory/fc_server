@@ -46,10 +46,12 @@
 | 响应字段 | 规则 |
 |---|---|
 | `total_players` | 已创建的唯一玩家账号数，包含当前请求玩家，是达成率分母 |
-| `items` | 每个请求 ID 恰好返回一项，顺序不限；合法但无人解锁的 ID 也必须返回，计数和比率为 0 |
+| `items` | 每个请求 ID 恰好返回一项，顺序与请求相同；合法但无人解锁的 ID 也必须返回，计数和比率为 0。例外：第一份快照尚未算好、或服务端读取 Redis 失败（只记日志，不返回错误）时返回 `total_players: 0`、`items: []`，客户端不展示达成率 |
 | `items[].achievement_id` | 与请求中的成就 ID 一致 |
 | `items[].unlocked_players` | 解锁过该成就的唯一玩家账号数，范围为 0～`total_players` |
 | `items[].unlock_rate_pct` | 百分比数值，范围 0～100，按 `unlocked_players / total_players × 100` 计算并四舍五入到小数点后一位；`total_players` 为 0 时返回 0 |
+
+`first_cultivation`（初窥天机，完成第一次修行）恒返回 `unlocked_players = total_players`、`unlock_rate_pct = 100`（`total_players` 为 0 时为 0），不使用实际解锁计数。
 
 响应仅包含全局聚合数，不包含玩家 ID、昵称、头像或个人解锁列表。
 
@@ -57,9 +59,8 @@
 |---|---:|
 | ID 列表为空、超过 100 个、重复或 ID 不合法 | 400 |
 | 未登录或 token 失效 | 401 |
-| Redis 统计数据不可用 | 503 |
 
-响应使用统一 `no-store` 缓存策略；客户端可在每次打开成就页时刷新统计。
+响应使用统一 `no-store` 缓存策略。统计每天计算一次，同一天内多次查询结果相同。
 
 ## 语义
 
@@ -97,7 +98,8 @@ CREATE TABLE player_achievement (
 
 ### 达成率计数
 
-- 统计接口从 Redis 读取聚合计数，不在 HTTP 请求路径查询 MySQL。`achievement:stats:player_count` 保存唯一玩家账号总数；`achievement:stats:unlocked:{achievement_id}` 保存解锁该成就的玩家数。
-- 新账号首次创建时在账号创建的原子流程中递增玩家总数；`/upload_achievement` 仅在首次解锁时递增对应成就计数，并与首次解锁判重在同一个 Lua 脚本中原子完成，重复上报不得重复计数。
-- Redis 统计数据丢失或首次上线时，可由 MySQL `player_profile` 与 `player_achievement` 重建；统计接口读取 Redis 中的计数快照。
-- 计数按唯一账号统计，不按设备、请求次数或解锁事件次数统计。
+- 达成率为**每日快照**，不在每次请求或每次解锁时计算。快照保存在 Redis `achievement:stats:snapshot`（JSON：日期、计算时间、玩家总数、各成就解锁人数；TTL 7 天）。
+- 快照日期按北京时间自然日划分。请求路径只读快照、从不等待统计：今天的快照存在则直接返回；只有旧快照时返回旧快照；一份都没有时返回空结果（见上）。后两种情况都会触发一次后台重新统计后立即返回。
+- 每个实例同一时间最多一个后台统计；多实例用 `achievement:stats:lock`（SET NX，5 分钟）互斥，拿不到锁的实例直接放弃，不等待。
+- 全量统计扫描 Redis（SCAN）：玩家总数 = `player:wx_*` 的唯一 key 数；某成就解锁人数 = 各 `achievements:{user_id}` 哈希中含该成就字段的玩家数。按 key 去重，计数按唯一账号统计，不按设备、请求次数或解锁事件次数统计。
+- 不在 HTTP 请求路径查询 MySQL。

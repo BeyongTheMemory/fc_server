@@ -104,7 +104,9 @@ func Init(cfg *config.Config) *App {
 	gameHistoryStorage := repository_impl.NewGameHistoryRedisStorage(redisClient, cfg.GameRecordQueueMax)
 	recordimpl.Init(gameRecordQueue, gameHistoryStorage)
 	achievementStorage := repository_impl.NewAchievementRedisStorage(redisClient, cfg.GameRecordQueueMax)
-	achievementimpl.Init(achievementStorage)
+	achievementimpl.Init(achievementStorage, achievementStorage, func(err error) {
+		util.Logger().Error("achievement stats failed", zap.Error(err))
+	})
 
 	syncer, err := ranksync.New(cfg, storage)
 	if err != nil {

@@ -359,6 +359,25 @@ func newRouter(cfg *config.Config) *gin.Engine {
 		handleSuccess(c, resp)
 	})
 
+	// POST /achievement_stats:成就页批量查询全局达成率(dto.AchievementStatsRequest)。
+	// 数据来自 Redis 中每天计算一次的快照,请求从不等待统计(第一份快照算好前返回空 items);
+	// "初窥天机"(first_cultivation)恒为 100%。
+	r.POST("/achievement_stats", middleware.NoStore(), requireAuth, func(c *gin.Context) {
+		if _, ok := identity(c); !ok {
+			return
+		}
+		request := &dto.AchievementStatsRequest{}
+		if !bindJSON(c, request) {
+			return
+		}
+		resp, err := processor.FetchAchievementStats(c.Request.Context(), request)
+		if err != nil {
+			handleError(c, err)
+			return
+		}
+		handleSuccess(c, resp)
+	})
+
 	return r
 }
 

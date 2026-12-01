@@ -84,3 +84,48 @@ type UploadAchievementResponse struct {
 	NewlyUnlocked bool   `json:"newly_unlocked"`
 	UnlockedAtMs  int64  `json:"unlocked_at_ms"`
 }
+
+// maxStatsIDs 单次达成率查询的成就 ID 上限。
+const maxStatsIDs = 100
+
+// AchievementStatsRequest POST /achievement_stats,需要 `Authorization: Bearer <token>`。
+//
+//	{"achievement_ids":["first_cultivation","first_tribulation"]}
+//
+// achievement_ids(必填):1~100 个不重复的成就 ID,每个 ID 遵循 /upload_achievement 的规则。
+// 达成率每天计算一次,同一天内多次查询结果相同。
+type AchievementStatsRequest struct {
+	AchievementIds []string `json:"achievement_ids"`
+}
+
+func (r *AchievementStatsRequest) Validate() error {
+	if r == nil || len(r.AchievementIds) == 0 {
+		return errors.New("achievement_ids is required")
+	}
+	if len(r.AchievementIds) > maxStatsIDs {
+		return fmt.Errorf("achievement_ids must contain at most %d ids", maxStatsIDs)
+	}
+	seen := make(map[string]struct{}, len(r.AchievementIds))
+	for _, id := range r.AchievementIds {
+		if id == "" || len(id) > maxAchievementIDLen || !achievementIDPattern.MatchString(id) {
+			return fmt.Errorf("achievement_ids: each id must be 1-%d characters of letters, digits, _ . : -", maxAchievementIDLen)
+		}
+		if _, dup := seen[id]; dup {
+			return fmt.Errorf("achievement_ids: duplicate id %q", id)
+		}
+		seen[id] = struct{}{}
+	}
+	return nil
+}
+
+// AchievementStatsResponse 全局达成率;items 与请求的 ID 一一对应(顺序同请求)。
+type AchievementStatsResponse struct {
+	TotalPlayers int64                  `json:"total_players"`
+	Items        []AchievementStatsItem `json:"items"`
+}
+
+type AchievementStatsItem struct {
+	AchievementId   string  `json:"achievement_id"`
+	UnlockedPlayers int64   `json:"unlocked_players"`
+	UnlockRatePct   float64 `json:"unlock_rate_pct"`
+}

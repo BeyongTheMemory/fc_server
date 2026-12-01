@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -170,6 +171,55 @@ func (f *fakeAchievements) Unlock(_ context.Context, a *achievemententity.Achiev
 	return a, true, nil
 }
 
+// fakeAchievementStats 内存中的达成率快照;CountStats 返回 counted,并记录调用次数。
+// 后台刷新在其他 goroutine 中运行,字段访问需加锁。
+type fakeAchievementStats struct {
+	mu      sync.Mutex
+	snap    *achievemententity.Stats
+	counted achievemententity.Stats
+	counts  int
+	err     error
+}
+
+func (f *fakeAchievementStats) LoadStats(context.Context) (*achievemententity.Stats, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.snap, f.err
+}
+
+func (f *fakeAchievementStats) SaveStats(_ context.Context, s *achievemententity.Stats) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.snap = s
+	return nil
+}
+
+func (f *fakeAchievementStats) CountStats(context.Context) (*achievemententity.Stats, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.counts++
+	c := f.counted
+	return &c, nil
+}
+
+// eventually 轮询 cond 直到为真(后台刷新完成),超时则失败。
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func (f *fakeAchievementStats) AcquireStatsLock(context.Context, string, time.Duration) (bool, error) {
+	return true, nil
+}
+
+func (f *fakeAchievementStats) ReleaseStatsLock(context.Context, string) error { return nil }
+
 type harness struct {
 	router   *gin.Engine
 	wechat   *persontest.FakeWechat
@@ -182,6 +232,7 @@ type harness struct {
 	records  *fakeRecordQueue
 	history  *fakeHistoryStore
 	achieved *fakeAchievements
+	stats    *fakeAchievementStats
 	runs     *runtest.Runs
 	logs     *observer.ObservedLogs
 }
@@ -203,6 +254,7 @@ func setup(t *testing.T, cfg *config.Config) *harness {
 		records:  &fakeRecordQueue{},
 		history:  &fakeHistoryStore{},
 		achieved: &fakeAchievements{data: map[string]*achievemententity.Achievement{}},
+		stats:    &fakeAchievementStats{},
 		runs:     runtest.NewRuns(),
 		logs:     logs,
 	}
@@ -216,7 +268,7 @@ func setup(t *testing.T, cfg *config.Config) *harness {
 	})
 	impl.Init(h.rank, 100, 10)
 	recordimpl.Init(h.records, h.history)
-	achievementimpl.Init(h.achieved)
+	achievementimpl.Init(h.achieved, h.stats, nil)
 	runimpl.Init(h.runs, runtest.NewLimiter(), runimpl.Options{TicketTTL: time.Hour, StartLimit: 100, StartWindow: time.Hour})
 	processor.Init(100_000, false)
 	if cfg == nil {
@@ -438,6 +490,7 @@ func TestProtectedEndpointsRequireToken(t *testing.T) {
 		{http.MethodPost, "/game_records", `{}`},
 		{http.MethodGet, "/game_records", ""},
 		{http.MethodPost, "/upload_achievement", `{"achievement_id":"a"}`},
+		{http.MethodPost, "/achievement_stats", `{"achievement_ids":["a"]}`},
 		{http.MethodPost, "/runs/start", ""},
 		{http.MethodPost, "/location/resolve", resolveBody},
 		{http.MethodGet, "/users/me/location", ""},
@@ -861,7 +914,8 @@ func TestEndToEndWithRedis(t *testing.T) {
 		t.Errorf("friend week = %v", friend)
 	}
 
-	achievementimpl.Init(repository_impl.NewAchievementRedisStorage(client, 100))
+	achievementStorage := repository_impl.NewAchievementRedisStorage(client, 100)
+	achievementimpl.Init(achievementStorage, achievementStorage, nil)
 	w, env = h.do(t, http.MethodPost, "/upload_achievement", tok, `{"achievement_id":"first_ascension","detail":{"stage":19}}`)
 	assertEnvelope(t, w, env, http.StatusOK)
 	w, env = h.do(t, http.MethodPost, "/upload_achievement", tok, `{"achievement_id":"first_ascension"}`)
@@ -872,6 +926,18 @@ func TestEndToEndWithRedis(t *testing.T) {
 	if q := client.LRange(ctx, "achievement:queue", 0, -1).Val(); len(q) != 1 || !strings.Contains(q[0], `"user_id":"`+id+`"`) ||
 		!strings.Contains(q[0], `"detail":{"stage":19}`) {
 		t.Errorf("achievement queue = %v", q)
+	}
+	// 达成率:首次查询触发后台统计;之后从真实 Redis 快照返回两名玩家(A 解锁 first_ascension),
+	// first_cultivation 恒为 100%
+	statsBody := `{"achievement_ids":["first_ascension","first_cultivation"]}`
+	w, env = h.do(t, http.MethodPost, "/achievement_stats", tok, statsBody)
+	assertEnvelope(t, w, env, http.StatusOK)
+	eventually(t, "stats snapshot", func() bool { return client.Exists(ctx, "achievement:stats:snapshot").Val() == 1 })
+	w, env = h.do(t, http.MethodPost, "/achievement_stats", tok, statsBody)
+	assertEnvelope(t, w, env, http.StatusOK)
+	if b, _ := json.Marshal(env["data"]); string(b) != `{"items":[{"achievement_id":"first_ascension","unlock_rate_pct":50,"unlocked_players":1},`+
+		`{"achievement_id":"first_cultivation","unlock_rate_pct":100,"unlocked_players":2}],"total_players":2}` {
+		t.Errorf("achievement stats = %s", b)
 	}
 
 	recordimpl.Init(repository_impl.NewGameRecordRedisQueue(client, 100), repository_impl.NewGameHistoryRedisStorage(client, 100))
@@ -1342,6 +1408,89 @@ func TestUploadAchievementErrors(t *testing.T) {
 	assertEnvelope(t, w, env, http.StatusServiceUnavailable)
 	if len(h.achieved.data) != 0 {
 		t.Error("nothing should be saved on errors")
+	}
+}
+
+func TestAchievementStats(t *testing.T) {
+	h := setup(t, nil)
+	tok, _ := h.login(t, "code-a")
+	h.stats.counted = achievemententity.Stats{TotalPlayers: 3, Unlocked: map[string]int64{"first_tribulation": 1, "first_cultivation": 2}}
+	body := `{"achievement_ids":["first_cultivation","first_tribulation","nobody_yet"]}`
+
+	// 还没有快照:立即返回空结果,统计在后台进行
+	w, env := h.do(t, http.MethodPost, "/achievement_stats", tok, body)
+	assertEnvelope(t, w, env, http.StatusOK)
+	if b, _ := json.Marshal(env["data"]); string(b) != `{"items":[],"total_players":0}` {
+		t.Errorf("before snapshot = %s", b)
+	}
+	eventually(t, "stats snapshot", func() bool { s, _ := h.stats.LoadStats(context.Background()); return s != nil })
+
+	w, env = h.do(t, http.MethodPost, "/achievement_stats", tok, body)
+	assertEnvelope(t, w, env, http.StatusOK)
+	if cc := w.Header().Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+		t.Errorf("Cache-Control = %q", cc)
+	}
+	data := env["data"].(map[string]interface{})
+	if data["total_players"].(float64) != 3 {
+		t.Errorf("total_players = %v", data["total_players"])
+	}
+	got := map[string][2]float64{}
+	for _, it := range data["items"].([]interface{}) {
+		m := it.(map[string]interface{})
+		got[m["achievement_id"].(string)] = [2]float64{m["unlocked_players"].(float64), m["unlock_rate_pct"].(float64)}
+	}
+	want := map[string][2]float64{
+		"first_cultivation": {3, 100}, // 初窥天机恒为 100%
+		"first_tribulation": {1, 33.3},
+		"nobody_yet":        {0, 0},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("items = %v", got)
+	}
+	for id, v := range want {
+		if got[id] != v {
+			t.Errorf("%s = %v, want %v", id, got[id], v)
+		}
+	}
+
+	// 同一天再次查询直接用快照,不重新统计
+	w, env = h.do(t, http.MethodPost, "/achievement_stats", tok, `{"achievement_ids":["first_tribulation"]}`)
+	assertEnvelope(t, w, env, http.StatusOK)
+	h.stats.mu.Lock()
+	defer h.stats.mu.Unlock()
+	if h.stats.counts != 1 {
+		t.Errorf("CountStats called %d times, want 1 per day", h.stats.counts)
+	}
+}
+
+func TestAchievementStatsErrors(t *testing.T) {
+	h := setup(t, nil)
+	tok, _ := h.login(t, "code-a")
+	tooMany := make([]string, 101)
+	for i := range tooMany {
+		tooMany[i] = fmt.Sprintf(`"a%d"`, i)
+	}
+	for name, body := range map[string]string{
+		"missing":   `{}`,
+		"empty":     `{"achievement_ids":[]}`,
+		"duplicate": `{"achievement_ids":["a","a"]}`,
+		"bad id":    `{"achievement_ids":["飞升"]}`,
+		"too long":  `{"achievement_ids":["` + strings.Repeat("a", 65) + `"]}`,
+		"too many":  `{"achievement_ids":[` + strings.Join(tooMany, ",") + `]}`,
+	} {
+		w, env := h.do(t, http.MethodPost, "/achievement_stats", tok, body)
+		if w.Code != http.StatusBadRequest || env["code"].(float64) != 400 {
+			t.Errorf("%s: status = %d", name, w.Code)
+		}
+	}
+	// Redis 读取失败:不把错误给客户端,返回空结果
+	h.stats.mu.Lock()
+	h.stats.err = errors.New("redis down")
+	h.stats.mu.Unlock()
+	w, env := h.do(t, http.MethodPost, "/achievement_stats", tok, `{"achievement_ids":["a"]}`)
+	assertEnvelope(t, w, env, http.StatusOK)
+	if b, _ := json.Marshal(env["data"]); string(b) != `{"items":[],"total_players":0}` {
+		t.Errorf("redis down = %s", b)
 	}
 }
 

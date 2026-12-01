@@ -30,7 +30,7 @@ func (f *fakeRepo) Unlock(_ context.Context, a *entity.Achievement) (*entity.Ach
 
 func TestUnlockDefaultsTimeAndIsIdempotent(t *testing.T) {
 	repo := &fakeRepo{data: map[string]*entity.Achievement{}}
-	app := New(repo)
+	app := New(repo, nil)
 	app.now = func() time.Time { return time.UnixMilli(1_800_000_000_000) }
 	ctx := context.Background()
 
@@ -53,7 +53,7 @@ func TestUnlockDefaultsTimeAndIsIdempotent(t *testing.T) {
 
 func TestUnlockStorageErrorsAreUnavailable(t *testing.T) {
 	for _, e := range []error{repository.ErrQueueFull, errors.New("redis down")} {
-		app := New(&fakeRepo{err: e})
+		app := New(&fakeRepo{err: e}, nil)
 		if _, _, err := app.Unlock(context.Background(), "wx_u", "a", 0, nil, "203.0.113.9"); !errors.Is(err, application.ErrUnavailable) {
 			t.Errorf("repo err %v → %v, want ErrUnavailable", e, err)
 		}
