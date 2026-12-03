@@ -160,6 +160,29 @@ func TestPlayerRebuildFromDBKeepsRevision(t *testing.T) {
 	}
 }
 
+func TestPlayerRebuildFromDBPaginatesByUserID(t *testing.T) {
+	ps, storage, db := newTestPlayerSyncer(t)
+	ctx := context.Background()
+	setRebuildPageSize(t, 2)
+	ids := []string{"wx_e", "wx_b", "wx_d", "wx_a", "wx_c"} // 5 行、每页 2 行:最后一页不满
+	for i, id := range ids {
+		if _, err := db.ExecContext(ctx, upsertPlayerSQL, id, "wx_app", "o-"+id, id, "", 10, 20, 15, int64(i+1),
+			"", "", 0); err != nil {
+			t.Fatalf("seed mysql %s: %v", id, err)
+		}
+	}
+	n, err := ps.RebuildFromDB(ctx)
+	if err != nil || n != len(ids) {
+		t.Fatalf("RebuildFromDB = %d, %v; want %d", n, err, len(ids))
+	}
+	for i, id := range ids {
+		p, err := storage.Get(ctx, id)
+		if err != nil || p.Revision != int64(i+1) || p.Profile.Nickname != id {
+			t.Errorf("rebuilt %s = (%+v, %v)", id, p, err)
+		}
+	}
+}
+
 func TestDisabledPlayerSyncerIsSafe(t *testing.T) {
 	util.InitLogger()
 	ps := NewPlayerSyncer(nil, nil, time.Second)

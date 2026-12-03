@@ -87,33 +87,53 @@ func (a *RunApplicationImpl) Start(ctx context.Context, userID string) (*entity.
 	return run, nil
 }
 
-func (a *RunApplicationImpl) AuthorizeScore(ctx context.Context, userID, runID string, stage int64, fingerprint string) error {
-	run, err := a.repo.Get(ctx, runID)
-	if errors.Is(err, repository.ErrRunNotFound) {
-		return application.ErrRunNotFound
-	}
+func (a *RunApplicationImpl) PrecheckScore(ctx context.Context, userID, runID string, stage int64, fingerprint string) error {
+	run, err := a.checkRun(ctx, userID, runID, stage, a.now().UnixMilli())
 	if err != nil {
-		return fmt.Errorf("%w: get run: %w", application.ErrUnavailable, err)
+		return err
 	}
-	// 别人的对局票与不存在的票不作区分,避免探测
-	if run.UserID != userID {
-		return application.ErrRunNotFound
-	}
-	nowMs := a.now().UnixMilli()
-	if a.opts.MinMsPerStage > 0 && nowMs-run.StartedAtMs < stage*a.opts.MinMsPerStage {
-		return application.ErrRunTooFast
-	}
-	result, err := a.repo.ClaimSubmission(ctx, runID, fingerprint, nowMs)
-	if errors.Is(err, repository.ErrRunNotFound) {
-		return application.ErrRunNotFound
-	}
-	if err != nil {
-		return fmt.Errorf("%w: claim run: %w", application.ErrUnavailable, err)
-	}
-	if result == repository.ClaimConflict {
+	if run.SubmittedFingerprint != "" && run.SubmittedFingerprint != fingerprint {
 		return application.ErrRunConflict
 	}
 	return nil
+}
+
+func (a *RunApplicationImpl) AuthorizeScore(ctx context.Context, userID, runID string, stage int64, fingerprint string) (string, error) {
+	nowMs := a.now().UnixMilli()
+	run, err := a.checkRun(ctx, userID, runID, stage, nowMs)
+	if err != nil {
+		return "", err
+	}
+	result, err := a.repo.ClaimSubmission(ctx, runID, fingerprint, nowMs)
+	if errors.Is(err, repository.ErrRunNotFound) {
+		return "", application.ErrRunNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("%w: claim run: %w", application.ErrUnavailable, err)
+	}
+	if result == repository.ClaimConflict {
+		return "", application.ErrRunConflict
+	}
+	return run.Seed, nil
+}
+
+// checkRun 只读校验:票存在、属于该玩家、耗时不快于下限。
+func (a *RunApplicationImpl) checkRun(ctx context.Context, userID, runID string, stage, nowMs int64) (*entity.Run, error) {
+	run, err := a.repo.Get(ctx, runID)
+	if errors.Is(err, repository.ErrRunNotFound) {
+		return nil, application.ErrRunNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: get run: %w", application.ErrUnavailable, err)
+	}
+	// 别人的对局票与不存在的票不作区分,避免探测
+	if run.UserID != userID {
+		return nil, application.ErrRunNotFound
+	}
+	if a.opts.MinMsPerStage > 0 && nowMs-run.StartedAtMs < stage*a.opts.MinMsPerStage {
+		return nil, application.ErrRunTooFast
+	}
+	return run, nil
 }
 
 func randomID() (string, error) {

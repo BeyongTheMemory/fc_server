@@ -41,6 +41,8 @@ type Options struct {
 	LoginRateWindow time.Duration
 	FriendTTL       time.Duration // 好友列表有效期,过期后需重新同步
 	MaxFriends      int           // 每个玩家最多保存的好友数
+	// ContentChecker 昵称审核(specs/007);nil 时资料写入一律返回 ErrUnavailable(不放行未审核昵称)。
+	ContentChecker provider.ContentChecker
 
 	// LocationResolver 逆地址解析;nil 表示未配置地图服务,解析接口返回 503。
 	LocationResolver   provider.LocationResolver
@@ -180,6 +182,32 @@ func (a *UserApplicationImpl) GetPlayers(ctx context.Context, userIDs []string) 
 }
 
 func (a *UserApplicationImpl) UpdateProfile(ctx context.Context, userID string, profile vo.Profile) (*entity.Person, error) {
+	if err := a.ReviewProfile(ctx, userID, profile); err != nil {
+		return nil, err
+	}
+	return a.SaveReviewedProfile(ctx, userID, profile)
+}
+
+func (a *UserApplicationImpl) ReviewProfile(ctx context.Context, userID string, profile vo.Profile) error {
+	if err := profile.Validate(); err != nil {
+		return fmt.Errorf("%w: %s", application.ErrInvalidProfile, err.Error())
+	}
+	player, err := a.GetPlayer(ctx, userID)
+	if err != nil {
+		return err
+	}
+	if a.opts.ContentChecker == nil {
+		// 未配置审核时拒绝写入,而不是放行未审核的昵称。
+		return fmt.Errorf("%w: content checker is not configured", application.ErrUnavailable)
+	}
+	if player.OpenID == "" || player.AppID != a.opts.AppID {
+		return fmt.Errorf("%w: player has no openid for this app", application.ErrUnavailable)
+	}
+	// 历史资料没有审核标记,与现值相同的昵称也要送审。
+	return a.opts.ContentChecker.CheckNickname(ctx, player.OpenID, profile.Nickname)
+}
+
+func (a *UserApplicationImpl) SaveReviewedProfile(ctx context.Context, userID string, profile vo.Profile) (*entity.Person, error) {
 	if err := profile.Validate(); err != nil {
 		return nil, fmt.Errorf("%w: %s", application.ErrInvalidProfile, err.Error())
 	}

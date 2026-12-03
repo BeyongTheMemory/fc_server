@@ -20,6 +20,11 @@ func ErrorStatus(err error) (int, string) {
 	switch {
 	case errors.Is(err, ErrInvalidParam), errors.Is(err, application.ErrInvalidProfile):
 		return http.StatusBadRequest, err.Error()
+	case errors.Is(err, provider.ErrContentRejected):
+		// specs/007 REQ-003:固定文案供客户端识别,不回显昵称或命中词。
+		return http.StatusBadRequest, "nickname rejected by content check"
+	case errors.Is(err, provider.ErrContentCheckUnavailable):
+		return http.StatusServiceUnavailable, "service unavailable"
 	case errors.Is(err, provider.ErrInvalidEncryptedData):
 		return http.StatusBadRequest, "invalid encrypted data, retry with a fresh wx.login code"
 	case errors.Is(err, application.ErrInvalidFriendData):

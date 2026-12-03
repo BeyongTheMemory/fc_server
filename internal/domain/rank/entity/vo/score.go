@@ -86,6 +86,7 @@ func (c Cultivation) norm() Cultivation {
 // Score 一局成绩。排名依次比较:到达的关卡数 → 最后一关修为 → 整局修为总数,
 // 三者都相同时由达成时间决定(先达成者在前)。
 type Score struct {
+	Seed             string      // 服务端签发的上榜对局种子，不参与排名或重试指纹。
 	Stage            int64       // 到达的关卡数
 	StageCultivation Cultivation // 最后一关获得的修为
 	TotalCultivation Cultivation // 整局获得的修为总数

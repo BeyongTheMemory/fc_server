@@ -250,6 +250,9 @@ func TestGameRecordSchemaMigratesLegacyTable(t *testing.T) {
 func TestGameHistoryRebuildFromDB(t *testing.T) {
 	gs, _, _ := newTestGameRecordSyncer(t)
 	ctx := context.Background()
+	// 每页 2 行:按 (user_id, client_run_id) 分页为 [a/run-1 a/run-2] [a/run-3 b/run-b] [],
+	// wx_a 跨页、页内按对局 ID 而非时间排序,回填时须整体按新→旧重排
+	setRebuildPageSize(t, 2)
 	batch := []*entity.GameRecord{gameRec("legacy", "wx_a", `{"stage":1}`, 1)}
 	for i := 1; i <= 3; i++ {
 		batch = append(batch, historyRow(t, fmt.Sprintf("a%d", i), "wx_a", fmt.Sprintf("run-%d", i), int64(1000*i), int64(i)))

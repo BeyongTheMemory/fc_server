@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS user_best_score (
   total_cultivation VARCHAR(4096) CHARACTER SET ascii NOT NULL,
   score_key         VARCHAR(8210) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   achieved_at       BIGINT       NOT NULL,
+  seed              VARCHAR(8) CHARACTER SET ascii NOT NULL DEFAULT '',
   client_ip         VARCHAR(45)  NOT NULL DEFAULT '',
   province          VARCHAR(64)  NOT NULL DEFAULT '',
   city              VARCHAR(64)  NOT NULL DEFAULT '',

@@ -60,7 +60,7 @@ func newTestSyncer(t *testing.T) (*Syncer, *repository_impl.RankRedisStorage, *s
 func execUpsert(t *testing.T, db *sql.DB, id, name string, s vo.Score, at int64) {
 	t.Helper()
 	if _, err := db.ExecContext(context.Background(), upsertSQL, id, name, s.Stage, s.StageCultivation.String(), s.TotalCultivation.String(),
-		repository_impl.ScoreKey(s), at, "203.0.113.9", "浙江省", "杭州市"); err != nil {
+		repository_impl.ScoreKey(s), at, "203.0.113.9", "浙江省", "杭州市", s.Seed); err != nil {
 		t.Fatalf("upsert: %v", err)
 	}
 }
@@ -149,6 +149,35 @@ func TestRebuildFromDB(t *testing.T) {
 	ub, ok, err := storage.GetUserBest(ctx, "u_r")
 	if err != nil || !ok || ub.Score != s || ub.AchievedAt != 1700000000 || ub.Province != "浙江省" {
 		t.Errorf("rebuilt meta = (%+v, %v, %v)", ub, ok, err)
+	}
+}
+
+// setRebuildPageSize 调小重建分页,让少量数据也跨越多页。
+func setRebuildPageSize(t *testing.T, n int) {
+	t.Helper()
+	old := rebuildPageSize
+	rebuildPageSize = n
+	t.Cleanup(func() { rebuildPageSize = old })
+}
+
+func TestRebuildFromDBPaginatesByUserID(t *testing.T) {
+	syncer, storage, db := newTestSyncer(t)
+	ctx := context.Background()
+	setRebuildPageSize(t, 2)
+	// 4 行、每页 2 行:两页满页后还要再查一次空页才结束
+	ids := []string{"u_d", "u_a", "u_c", "u_b"}
+	for i, id := range ids {
+		execUpsert(t, db, id, id, vo.Score{Stage: int64(i + 1), StageCultivation: "1", TotalCultivation: "1"}, int64(1700000000+i))
+	}
+	count, err := syncer.RebuildFromDB(ctx)
+	if err != nil || count != len(ids) {
+		t.Fatalf("RebuildFromDB = %d, %v; want %d, nil", count, err, len(ids))
+	}
+	for i, id := range ids {
+		ub, ok, err := storage.GetUserBest(ctx, id)
+		if err != nil || !ok || ub.Score.Stage != int64(i+1) {
+			t.Errorf("rebuilt %s = (%+v, %v, %v)", id, ub, ok, err)
+		}
 	}
 }
 

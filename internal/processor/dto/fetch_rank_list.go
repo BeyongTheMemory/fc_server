@@ -62,6 +62,7 @@ type RankResultDto struct {
 //   - 远程加载头像需在小游戏后台把头像域名(如 thirdwx.qlogo.cn)加入 downloadFile 合法域名,
 //     以真机加载结果为准。
 type ScoreMetaDto struct {
+	Seed             string `json:"seed,omitempty"`
 	Rank             int    `json:"rank"`
 	UserId           string `json:"user_id"`
 	UserName         string `json:"user_name"`
@@ -98,6 +99,7 @@ func newRankResultDto(rankResult *rankentity.RankResult, players map[string]*ent
 	scoreMetaList := make([]*ScoreMetaDto, 0, len(rankResult.ScoreMetaList))
 	for i, scoreMeta := range rankResult.ScoreMetaList {
 		item := &ScoreMetaDto{
+			Seed:             scoreMeta.Score.Seed,
 			Rank:             i + 1,
 			UserId:           scoreMeta.UserInfo.UserId,
 			UserName:         scoreMeta.UserInfo.UserName,

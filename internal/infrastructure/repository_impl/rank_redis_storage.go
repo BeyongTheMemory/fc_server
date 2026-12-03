@@ -84,7 +84,7 @@ local function replaceEntry(uKey, base, ttl)
     end
   end
   redis.call('HSET', uKey, 'name', name, 'stage', ARGV[3], 'scult', ARGV[4], 'tcult', ARGV[5],
-    'skey', skey, 'achieved_at', ts, 'member', member, 'prov', prov, 'city', city, 'ip', ip)
+    'skey', skey, 'achieved_at', ts, 'member', member, 'prov', prov, 'city', city, 'ip', ip, 'seed', ARGV[17])
 end
 
 local function updateWindow(uKey, base, win, ttl)
@@ -124,8 +124,8 @@ if mWin ~= '' then
   updateWindow(mUserKey, 'lb:m:' .. mWin .. ':', mWin, mTTL)
 end
 
-local best = redis.call('HMGET', userKey, 'stage', 'scult', 'tcult')
-return {updated, best[1], best[2], best[3]}
+local best = redis.call('HMGET', userKey, 'stage', 'scult', 'tcult', 'seed')
+return {updated, best[1], best[2], best[3], best[4] or ''}
 `
 
 var uploadBestScript = redis.NewScript(luaUploadBest)
@@ -194,16 +194,18 @@ func (r *RankRedisStorage) uploadBest(ctx context.Context, location *vo.Location
 		wWin, mWin, weekTTLSeconds, monthTTLSeconds,
 		encodeMember(score, achievedAt, user.UserId),
 		scoreKey(score),
-		clientIP,
+		clientIP, score.Seed,
 	).Slice()
 	if err != nil {
 		return false, vo.Score{}, fmt.Errorf("upload best score: %w", err)
 	}
-	if len(res) != 4 {
+	if len(res) != 5 {
 		return false, vo.Score{}, fmt.Errorf("upload best score: unexpected script reply %v", res)
 	}
 	updated, _ := res[0].(int64)
+	seed, _ := res[4].(string)
 	return updated == 1, vo.Score{
+		Seed:             seed,
 		Stage:            parseInt64(res[1]),
 		StageCultivation: parseCultivation(res[2]),
 		TotalCultivation: parseCultivation(res[3]),
@@ -333,35 +335,43 @@ func (r *RankRedisStorage) GetBoards(ctx context.Context, refs []repository.Boar
 		}
 	}
 
-	// 昵称来自各窗口元数据(无玩家资料的历史成员才会用到),同一 key 只读一次
-	names := map[string]string{}
-	var metaKeys []string
-	for _, bc := range cmds {
+	// 昵称来自各窗口元数据；种子必须与这次 ZREVRANGE 读取的成绩对应。
+	metaPipe := r.client.Pipeline()
+	metadata := map[string]*redis.SliceCmd{}
+	queueMeta := func(key string) {
+		if metadata[key] == nil {
+			metadata[key] = metaPipe.HMGet(ctx, key, "name", "member", "seed")
+		}
+	}
+	for i, bc := range cmds {
 		if bc.entries == nil {
 			continue
 		}
-		for _, m := range bc.entries.Val() {
-			if _, _, id, ok := decodeMember(m); ok {
-				mk := bc.wc.metaKey(id)
-				if _, seen := names[mk]; !seen {
-					names[mk] = ""
-					metaKeys = append(metaKeys, mk)
+		for _, member := range bc.entries.Val() {
+			if _, _, id, ok := decodeMember(member); ok {
+				queueMeta(bc.wc.metaKey(id))
+			}
+		}
+		if self[refs[i].Window] != "" {
+			queueMeta(bc.wc.metaKey(userId))
+		}
+	}
+	if metaPipe.Len() > 0 {
+		if _, err := metaPipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
+			return nil, fmt.Errorf("fetch rank metadata: %w", err)
+		}
+	}
+	details := func(key, member string) (name, seed string) {
+		if cmd := metadata[key]; cmd != nil {
+			values := cmd.Val()
+			if len(values) == 3 {
+				name, _ = values[0].(string)
+				if values[1] == member {
+					seed, _ = values[2].(string)
 				}
 			}
 		}
-	}
-	if len(metaKeys) > 0 {
-		metaPipe := r.client.Pipeline()
-		nameCmds := make([]*redis.StringCmd, len(metaKeys))
-		for i, mk := range metaKeys {
-			nameCmds[i] = metaPipe.HGet(ctx, mk, "name")
-		}
-		if _, err := metaPipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
-			return nil, fmt.Errorf("fetch user names: %w", err)
-		}
-		for i, mk := range metaKeys {
-			names[mk] = nameCmds[i].Val()
-		}
+		return
 	}
 
 	results := make([]*entity.RankResult, 0, len(refs))
@@ -374,8 +384,10 @@ func (r *RankRedisStorage) GetBoards(ctx context.Context, refs []repository.Boar
 				if !ok {
 					continue
 				}
+				name, seed := details(bc.wc.metaKey(id), m)
+				score.Seed = seed
 				board.ScoreMetaList = append(board.ScoreMetaList, &vo.ScoreMeta{
-					UserInfo:   &vo.UserInfo{UserId: id, UserName: names[bc.wc.metaKey(id)]},
+					UserInfo:   &vo.UserInfo{UserId: id, UserName: name},
 					Score:      score,
 					CreateTime: at,
 				})
@@ -383,7 +395,9 @@ func (r *RankRedisStorage) GetBoards(ctx context.Context, refs []repository.Boar
 			if bc.selfRank != nil {
 				if rank, err := bc.selfRank.Result(); err == nil {
 					board.SelfRank = rank + 1
-					board.SelfScore, _, _, _ = decodeMember(self[refs[i].Window])
+					member := self[refs[i].Window]
+					board.SelfScore, _, _, _ = decodeMember(member)
+					_, board.SelfScore.Seed = details(bc.wc.metaKey(userId), member)
 				}
 			}
 		}
@@ -401,23 +415,25 @@ func (r *RankRedisStorage) GetMemberBests(ctx context.Context, window string, us
 	pipe := r.client.Pipeline()
 	cmds := make([]*redis.SliceCmd, len(userIds))
 	for i, id := range userIds {
-		cmds[i] = pipe.HMGet(ctx, wc.metaKey(id), "stage", "scult", "tcult", "achieved_at", "name", "win")
+		cmds[i] = pipe.HMGet(ctx, wc.metaKey(id), "stage", "scult", "tcult", "achieved_at", "name", "win", "seed")
 	}
 	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
 		return nil, fmt.Errorf("fetch member bests: %w", err)
 	}
 	for i, id := range userIds {
 		vals := cmds[i].Val()
-		if len(vals) != 6 || vals[0] == nil {
+		if len(vals) != 7 || vals[0] == nil {
 			continue
 		}
 		if wc.winID != "" && vals[5] != wc.winID {
 			continue // 上一期的成绩不算当期
 		}
 		name, _ := vals[4].(string)
+		seed, _ := vals[6].(string)
 		out = append(out, &vo.ScoreMeta{
 			UserInfo: &vo.UserInfo{UserId: id, UserName: name},
 			Score: vo.Score{
+				Seed:             seed,
 				Stage:            parseInt64(vals[0]),
 				StageCultivation: parseCultivation(vals[1]),
 				TotalCultivation: parseCultivation(vals[2]),
@@ -492,6 +508,7 @@ func (r *RankRedisStorage) GetUserBest(ctx context.Context, userId string) (*Use
 		UserId:   userId,
 		UserName: m["name"],
 		Score: vo.Score{
+			Seed:             m["seed"],
 			Stage:            parseInt64(m["stage"]),
 			StageCultivation: parseCultivation(m["scult"]),
 			TotalCultivation: parseCultivation(m["tcult"]),

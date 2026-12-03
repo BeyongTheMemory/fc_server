@@ -44,6 +44,7 @@ func (r *Runs) Get(_ context.Context, runID string) (*entity.Run, error) {
 		return nil, repository.ErrRunNotFound
 	}
 	clone := *run
+	clone.SubmittedFingerprint = r.Submitted[runID]
 	return &clone, nil
 }
 

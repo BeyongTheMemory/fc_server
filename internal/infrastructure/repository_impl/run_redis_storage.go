@@ -76,6 +76,7 @@ func (s *RunRedisStorage) Get(ctx context.Context, runID string) (*entity.Run, e
 	return &entity.Run{
 		ID: runID, UserID: m["user_id"], Seed: m["seed"],
 		StartedAtMs: started, ExpiresAtMs: expires,
+		SubmittedFingerprint: m["submitted"],
 	}, nil
 }
 

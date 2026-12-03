@@ -8,4 +8,6 @@ type Run struct {
 	Seed        string // 本局随机种子
 	StartedAtMs int64
 	ExpiresAtMs int64
+	// SubmittedFingerprint 已占用提交名额的成绩指纹,空表示尚未提交。
+	SubmittedFingerprint string
 }

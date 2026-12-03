@@ -86,14 +86,18 @@ func setupPlayers(t *testing.T) *persontest.Players {
 	return players
 }
 
+// testChecker setupPerson 注入的昵称审核替身;各测试可设置拒绝词或错误。
+var testChecker *persontest.FakeContentChecker
+
 func setupPerson(t *testing.T) (*persontest.Players, *persontest.Friends) {
 	t.Helper()
 	ctx := context.Background()
 	players := persontest.NewPlayers()
 	friends := persontest.NewFriends()
+	testChecker = persontest.NewFakeContentChecker()
 	personimpl.Init(persontest.NewFakeWechat(), players, persontest.NewSessions(), persontest.NewLimiter(), friends,
 		personimpl.Options{AppID: "wx_app", SessionTTL: time.Hour, LoginRateLimit: 10, LoginRateWindow: time.Minute,
-			FriendTTL: time.Hour, MaxFriends: 100})
+			FriendTTL: time.Hour, MaxFriends: 100, ContentChecker: testChecker})
 	for _, id := range []string{testUserID, unnamedUser} {
 		if _, err := players.UpsertOnLogin(ctx, id, "wx_app", "openid-"+id, 1); err != nil {
 			t.Fatalf("seed player: %v", err)

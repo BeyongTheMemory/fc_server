@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS user_best_score (
   total_cultivation VARCHAR(4096) CHARACTER SET ascii NOT NULL,
   score_key         VARCHAR(8210) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   achieved_at       BIGINT       NOT NULL,
+  seed              VARCHAR(8) CHARACTER SET ascii NOT NULL DEFAULT '',
   client_ip         VARCHAR(45)  NOT NULL DEFAULT '',
   province          VARCHAR(64)  NOT NULL DEFAULT '',
   city              VARCHAR(64)  NOT NULL DEFAULT '',
@@ -45,14 +46,15 @@ CREATE TABLE IF NOT EXISTS user_best_score (
 const upsertSQL = `
 INSERT INTO user_best_score
   (user_id, user_name, stage, stage_cultivation, total_cultivation, score_key,
-   achieved_at, client_ip, province, city)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+   achieved_at, client_ip, province, city, seed)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON DUPLICATE KEY UPDATE
   user_name         = IF(VALUES(score_key) >= score_key, VALUES(user_name), user_name),
   stage             = IF(VALUES(score_key) >  score_key, VALUES(stage), stage),
   stage_cultivation = IF(VALUES(score_key) >  score_key, VALUES(stage_cultivation), stage_cultivation),
   total_cultivation = IF(VALUES(score_key) >  score_key, VALUES(total_cultivation), total_cultivation),
   achieved_at       = IF(VALUES(score_key) >  score_key, VALUES(achieved_at), achieved_at),
+  seed              = IF(VALUES(score_key) >  score_key, VALUES(seed), seed),
   client_ip         = IF(VALUES(score_key) >  score_key, VALUES(client_ip), client_ip),
   province          = IF(VALUES(score_key) >= score_key, VALUES(province), province),
   city              = IF(VALUES(score_key) >= score_key, VALUES(city), city),
@@ -183,6 +185,16 @@ func (s *Syncer) ensureSchema(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, createTableDDL); err != nil {
 		return fmt.Errorf("ensure schema: %w", err)
 	}
+	var hasSeed int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.COLUMNS
+WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'user_best_score' AND COLUMN_NAME = 'seed'`).Scan(&hasSeed); err != nil {
+		return fmt.Errorf("check rank seed column: %w", err)
+	}
+	if hasSeed == 0 {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE user_best_score ADD COLUMN seed VARCHAR(8) CHARACTER SET ascii NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("add rank seed column: %w", err)
+		}
+	}
 	s.schemaReady = true
 	return nil
 }
@@ -240,7 +252,7 @@ func (s *Syncer) upsertBatch(ctx context.Context, ids []string) error {
 		if _, err := stmt.ExecContext(ctx,
 			ub.UserId, ub.UserName, ub.Score.Stage, ub.Score.StageCultivation.String(), ub.Score.TotalCultivation.String(),
 			repository_impl.ScoreKey(ub.Score), ub.AchievedAt, ub.ClientIP,
-			ub.Province, ub.City); err != nil {
+			ub.Province, ub.City, ub.Score.Seed); err != nil {
 			return err
 		}
 	}
@@ -255,31 +267,39 @@ func (s *Syncer) RebuildFromDB(ctx context.Context) (int, error) {
 	if err := s.ensureSchema(ctx); err != nil {
 		return 0, err
 	}
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT user_id, user_name, stage, stage_cultivation, total_cultivation, achieved_at,
-  client_ip, province, city FROM user_best_score`)
-	if err != nil {
-		return 0, fmt.Errorf("query user_best_score: %w", err)
-	}
-	defer rows.Close()
 	count := 0
-	for rows.Next() {
+	err := scanByCursor(ctx, s.db, selectBestFirstPageSQL, selectBestNextPageSQL, func(rows *sql.Rows) ([]any, error) {
 		ub := &repository_impl.UserBest{}
 		var last, total string
 		if err := rows.Scan(&ub.UserId, &ub.UserName, &ub.Score.Stage, &last,
-			&total, &ub.AchievedAt, &ub.ClientIP, &ub.Province, &ub.City); err != nil {
-			return count, err
+			&total, &ub.AchievedAt, &ub.ClientIP, &ub.Province, &ub.City, &ub.Score.Seed); err != nil {
+			return nil, err
 		}
+		var err error
 		if ub.Score.StageCultivation, err = vo.ParseCultivation(last); err != nil {
-			return count, fmt.Errorf("user %s stage_cultivation: %w", ub.UserId, err)
+			return nil, fmt.Errorf("user %s stage_cultivation: %w", ub.UserId, err)
 		}
 		if ub.Score.TotalCultivation, err = vo.ParseCultivation(total); err != nil {
-			return count, fmt.Errorf("user %s total_cultivation: %w", ub.UserId, err)
+			return nil, fmt.Errorf("user %s total_cultivation: %w", ub.UserId, err)
 		}
 		if err := s.storage.RestoreBest(ctx, ub); err != nil {
-			return count, err
+			return nil, err
 		}
 		count++
+		return []any{ub.UserId}, nil
+	})
+	if err != nil {
+		return count, fmt.Errorf("rebuild from user_best_score: %w", err)
 	}
-	return count, rows.Err()
+	return count, nil
 }
+
+// 重建按主键 user_id 游标分页(scanByCursor)。
+const (
+	selectBestColumns = `SELECT user_id, user_name, stage, stage_cultivation, total_cultivation, achieved_at,
+  client_ip, province, city, seed FROM user_best_score`
+	selectBestFirstPageSQL = selectBestColumns + `
+ORDER BY user_id LIMIT ?`
+	selectBestNextPageSQL = selectBestColumns + `
+WHERE user_id > ? ORDER BY user_id LIMIT ?`
+)

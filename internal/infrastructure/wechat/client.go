@@ -125,13 +125,17 @@ func classifyErrCode(code int) error {
 
 // transportError 把网络错误归类为超时或上游失败,丢弃可能携带 URL 的原始错误文本。
 func transportError(err error) error {
+	return transportErrorOp("", err)
+}
+
+func transportErrorOp(op string, err error) error {
 	var netErr net.Error
 	switch {
 	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &netErr) && netErr.Timeout():
-		return &provider.UpstreamError{Kind: provider.ErrUpstreamTimeout}
+		return &provider.UpstreamError{Op: op, Kind: provider.ErrUpstreamTimeout}
 	case errors.Is(err, context.Canceled):
-		return &provider.UpstreamError{Kind: provider.ErrUpstreamTimeout, Detail: "request canceled"}
+		return &provider.UpstreamError{Op: op, Kind: provider.ErrUpstreamTimeout, Detail: "request canceled"}
 	default:
-		return &provider.UpstreamError{Kind: provider.ErrUpstream, Detail: "transport error"}
+		return &provider.UpstreamError{Op: op, Kind: provider.ErrUpstream, Detail: "transport error"}
 	}
 }

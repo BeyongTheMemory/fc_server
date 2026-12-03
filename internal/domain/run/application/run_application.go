@@ -20,5 +20,9 @@ type RunApplication interface {
 	Start(ctx context.Context, userID string) (*entity.Run, error)
 	// AuthorizeScore 校验玩家凭 runID 上报到达 stage 关的成绩是否被允许,并占用本局唯一的提交名额。
 	// fingerprint 唯一标识这份成绩(同一成绩重试返回成功,不同成绩返回 ErrRunConflict)。
-	AuthorizeScore(ctx context.Context, userID, runID string, stage int64, fingerprint string) error
+	AuthorizeScore(ctx context.Context, userID, runID string, stage int64, fingerprint string) (seed string, err error)
+	// PrecheckScore 只读地执行 AuthorizeScore 的同一组校验(票存在且属于玩家、耗时、已提交的成绩是否冲突),
+	// 不占用提交名额。用于在昂贵或可能失败的前置步骤(如昵称审核)之前尽早拒绝;
+	// 通过后仍须调用 AuthorizeScore 原子占票,并发下每张票只接受一种成绩由后者保证。
+	PrecheckScore(ctx context.Context, userID, runID string, stage int64, fingerprint string) error
 }

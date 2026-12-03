@@ -78,20 +78,20 @@ func TestAuthorizeScore(t *testing.T) {
 	ctx := context.Background()
 	run, _ := f.app.Start(ctx, "wx_u")
 
-	if err := f.app.AuthorizeScore(ctx, "wx_u", run.ID, 12, "fp-1"); err != nil {
+	if _, err := f.app.AuthorizeScore(ctx, "wx_u", run.ID, 12, "fp-1"); err != nil {
 		t.Fatalf("first submit: %v", err)
 	}
 	// 客户端重试相同成绩:成功
-	if err := f.app.AuthorizeScore(ctx, "wx_u", run.ID, 12, "fp-1"); err != nil {
+	if _, err := f.app.AuthorizeScore(ctx, "wx_u", run.ID, 12, "fp-1"); err != nil {
 		t.Errorf("replay err = %v, want allowed", err)
 	}
 	// 同一局换一份成绩:冲突
-	if err := f.app.AuthorizeScore(ctx, "wx_u", run.ID, 13, "fp-2"); !errors.Is(err, application.ErrRunConflict) {
+	if _, err := f.app.AuthorizeScore(ctx, "wx_u", run.ID, 13, "fp-2"); !errors.Is(err, application.ErrRunConflict) {
 		t.Errorf("different score err = %v, want ErrRunConflict", err)
 	}
 	// 别人的票、不存在的票:同一错误
 	for _, tc := range []struct{ user, run string }{{"wx_other", run.ID}, {"wx_u", "nonexistent"}} {
-		if err := f.app.AuthorizeScore(ctx, tc.user, tc.run, 1, "fp"); !errors.Is(err, application.ErrRunNotFound) {
+		if _, err := f.app.AuthorizeScore(ctx, tc.user, tc.run, 1, "fp"); !errors.Is(err, application.ErrRunNotFound) {
 			t.Errorf("%+v err = %v, want ErrRunNotFound", tc, err)
 		}
 	}
@@ -103,14 +103,14 @@ func TestAuthorizeScoreMinimumTime(t *testing.T) {
 	run, _ := f.app.Start(ctx, "wx_u")
 
 	f.clock = f.clock.Add(59 * time.Second)
-	if err := f.app.AuthorizeScore(ctx, "wx_u", run.ID, 6, "fp"); !errors.Is(err, application.ErrRunTooFast) {
+	if _, err := f.app.AuthorizeScore(ctx, "wx_u", run.ID, 6, "fp"); !errors.Is(err, application.ErrRunTooFast) {
 		t.Fatalf("6 stages in 59s err = %v, want ErrRunTooFast", err)
 	}
 	if _, claimed := f.runs.Submitted[run.ID]; claimed {
 		t.Error("rejected score must not use up the run")
 	}
 	f.clock = f.clock.Add(time.Second)
-	if err := f.app.AuthorizeScore(ctx, "wx_u", run.ID, 6, "fp"); err != nil {
+	if _, err := f.app.AuthorizeScore(ctx, "wx_u", run.ID, 6, "fp"); err != nil {
 		t.Errorf("6 stages in 60s err = %v, want allowed", err)
 	}
 }
@@ -119,7 +119,47 @@ func TestAuthorizeScoreStorageError(t *testing.T) {
 	f := newFixture(t, 0)
 	run, _ := f.app.Start(context.Background(), "wx_u")
 	f.runs.Err = errors.New("redis down")
-	if err := f.app.AuthorizeScore(context.Background(), "wx_u", run.ID, 1, "fp"); !errors.Is(err, application.ErrUnavailable) {
+	if _, err := f.app.AuthorizeScore(context.Background(), "wx_u", run.ID, 1, "fp"); !errors.Is(err, application.ErrUnavailable) {
 		t.Errorf("err = %v, want ErrUnavailable", err)
+	}
+}
+
+func TestPrecheckScoreIsReadOnly(t *testing.T) {
+	f := newFixture(t, 1000)
+	ctx := context.Background()
+	run, err := f.app.Start(ctx, "wx_u")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.clock = f.clock.Add(time.Minute)
+
+	if err := f.app.PrecheckScore(ctx, "wx_u", run.ID, 10, "fp-1"); err != nil {
+		t.Fatalf("precheck: %v", err)
+	}
+	if _, claimed := f.runs.Submitted[run.ID]; claimed {
+		t.Fatal("precheck must not claim the run")
+	}
+	if err := f.app.PrecheckScore(ctx, "wx_other", run.ID, 10, "fp-1"); !errors.Is(err, application.ErrRunNotFound) {
+		t.Errorf("other player's run err = %v", err)
+	}
+	if err := f.app.PrecheckScore(ctx, "wx_u", "missing", 10, "fp-1"); !errors.Is(err, application.ErrRunNotFound) {
+		t.Errorf("missing run err = %v", err)
+	}
+	if err := f.app.PrecheckScore(ctx, "wx_u", run.ID, 61, "fp-1"); !errors.Is(err, application.ErrRunTooFast) {
+		t.Errorf("too fast err = %v", err)
+	}
+
+	if _, err := f.app.AuthorizeScore(ctx, "wx_u", run.ID, 10, "fp-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.app.PrecheckScore(ctx, "wx_u", run.ID, 10, "fp-1"); err != nil {
+		t.Errorf("same score after claim should pass precheck (idempotent retry): %v", err)
+	}
+	if err := f.app.PrecheckScore(ctx, "wx_u", run.ID, 10, "fp-2"); !errors.Is(err, application.ErrRunConflict) {
+		t.Errorf("different score after claim err = %v, want ErrRunConflict", err)
+	}
+	f.runs.Err = errors.New("redis down")
+	if err := f.app.PrecheckScore(ctx, "wx_u", run.ID, 10, "fp-1"); !errors.Is(err, application.ErrUnavailable) {
+		t.Errorf("storage error = %v, want ErrUnavailable", err)
 	}
 }

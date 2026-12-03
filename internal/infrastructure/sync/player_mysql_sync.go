@@ -223,29 +223,37 @@ func (s *PlayerSyncer) RebuildFromDB(ctx context.Context) (int, error) {
 	if err := s.ensureSchema(ctx); err != nil {
 		return 0, err
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT user_id, appid, openid, nickname, avatar_url,
-  created_at, last_login_at, updated_at, revision, province, city, location_at FROM player_profile`)
-	if err != nil {
-		return 0, fmt.Errorf("query player_profile: %w", err)
-	}
-	defer rows.Close()
 	count := 0
-	for rows.Next() {
+	err := scanByCursor(ctx, s.db, selectPlayerFirstPageSQL, selectPlayerNextPageSQL, func(rows *sql.Rows) ([]any, error) {
 		p := &entity.Person{}
 		var profile vo.Profile
 		if err := rows.Scan(&p.ID, &p.AppID, &p.OpenID, &profile.Nickname, &profile.AvatarURL,
 			&p.CreatedTime, &p.LastLoginTime, &p.UpdatedTime, &p.Revision,
 			&p.Location.Province, &p.Location.City, &p.LocationResolvedAt); err != nil {
-			return count, err
+			return nil, err
 		}
 		p.Profile = profile
 		restored, err := s.storage.Restore(ctx, p)
 		if err != nil {
-			return count, err
+			return nil, err
 		}
 		if restored {
 			count++
 		}
+		return []any{p.ID}, nil
+	})
+	if err != nil {
+		return count, fmt.Errorf("rebuild from player_profile: %w", err)
 	}
-	return count, rows.Err()
+	return count, nil
 }
+
+// 重建按主键 user_id 游标分页(scanByCursor)。
+const (
+	selectPlayerColumns = `SELECT user_id, appid, openid, nickname, avatar_url,
+  created_at, last_login_at, updated_at, revision, province, city, location_at FROM player_profile`
+	selectPlayerFirstPageSQL = selectPlayerColumns + `
+ORDER BY user_id LIMIT ?`
+	selectPlayerNextPageSQL = selectPlayerColumns + `
+WHERE user_id > ? ORDER BY user_id LIMIT ?`
+)

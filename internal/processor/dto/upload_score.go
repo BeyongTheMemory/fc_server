@@ -42,6 +42,9 @@ import (
 //   - 玩家身份只取自 token,请求里不传 user_id;token 失效(401)时重新 wx.login 登录后重试一次。
 //   - profile 可选,见 ProfileDto:玩家已授权头像昵称时带上,服务端先保存资料再记分;
 //     玩家拒绝或尚未授权时省略,服务端沿用已保存的资料(从未授权则榜单显示“无名”与默认头像)。
+//   - 带 profile 时昵称须先通过微信内容审核(specs/007),规则与 PATCH /users/me/profile 相同:
+//     被拒返回 400 "nickname rejected by content check",审核超时/异常返回 504/502/503。
+//     这些失败都不记分、不改资料、不消耗对局票,可用同一个 run_id 修正昵称或省略 profile 后重试。
 //   - 任一字段不合法时整个请求返回 400,不记分、不改资料、不消耗对局票,修正后重试。
 //   - 重复上传同一局是安全的(updated=false,不会产生新纪录)。
 type UploadScoreRequest struct {
@@ -92,6 +95,7 @@ type UploadScoreResponse struct {
 
 // ScoreDto 一局成绩。修为为规范化的十进制字符串(见 UploadScoreRequest 的数值协议)。
 type ScoreDto struct {
+	Seed             string `json:"seed,omitempty"`
 	Stage            int64  `json:"stage"`
 	StageCultivation string `json:"stage_cultivation"`
 	TotalCultivation string `json:"total_cultivation"`
@@ -102,5 +106,5 @@ func NewScoreDto(s vo.Score) *ScoreDto {
 	if s.IsZero() {
 		return nil
 	}
-	return &ScoreDto{Stage: s.Stage, StageCultivation: s.StageCultivation.String(), TotalCultivation: s.TotalCultivation.String()}
+	return &ScoreDto{Seed: s.Seed, Stage: s.Stage, StageCultivation: s.StageCultivation.String(), TotalCultivation: s.TotalCultivation.String()}
 }

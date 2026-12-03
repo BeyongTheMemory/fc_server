@@ -33,6 +33,10 @@ func NewUserDto(p *entity.Person) *UserDto {
 //   - 小游戏后台的隐私保护指引须声明收集“用户信息(昵称、头像)”,用途为排行榜展示。
 //   - 校验规则:nickname 1~64 个字符、不含控制字符;avatar_url 可为空,
 //     否则须为 https 链接且 ≤2048 字节。不合法返回 400。
+//   - 内容审核(specs/007):每次提交 profile(含昵称未变、只改头像)都会把昵称送微信审核,
+//     通过后才保存。昵称被拒返回 400,msg 固定为 "nickname rejected by content check",
+//     可提示“这个道号含有不合适的文字，请换一个”;审核超时 504、上游异常 502、暂不可用 503,
+//     均可稍后重试,且不需要重新登录。失败时资料保持原样。
 type ProfileDto struct {
 	Nickname  string `json:"nickname"`
 	AvatarUrl string `json:"avatar_url"`

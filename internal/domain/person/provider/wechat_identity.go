@@ -21,13 +21,18 @@ var (
 // UpstreamError 携带微信 errcode 的分类错误。Error() 只含操作名与 errcode,
 // 不含请求 URL、code 或密钥,可以安全写日志。
 type UpstreamError struct {
+	Op      string // 上游操作名,空表示 code2session
 	Kind    error
 	ErrCode int
 	Detail  string
 }
 
 func (e *UpstreamError) Error() string {
-	msg := fmt.Sprintf("code2session: %v", e.Kind)
+	op := e.Op
+	if op == "" {
+		op = "code2session"
+	}
+	msg := fmt.Sprintf("%s: %v", op, e.Kind)
 	if e.ErrCode != 0 {
 		msg += fmt.Sprintf(" (errcode=%d)", e.ErrCode)
 	}

@@ -228,6 +228,7 @@ type harness struct {
 	limiter  *persontest.Limiter
 	friends  *persontest.Friends
 	locator  *persontest.FakeLocationResolver
+	checker  *persontest.FakeContentChecker
 	rank     *fakeRankStorage
 	records  *fakeRecordQueue
 	history  *fakeHistoryStore
@@ -250,6 +251,7 @@ func setup(t *testing.T, cfg *config.Config) *harness {
 		limiter:  persontest.NewLimiter(),
 		friends:  persontest.NewFriends(),
 		locator:  &persontest.FakeLocationResolver{Location: personvo.Location{Province: "浙江省", City: "杭州市"}},
+		checker:  persontest.NewFakeContentChecker(),
 		rank:     &fakeRankStorage{},
 		records:  &fakeRecordQueue{},
 		history:  &fakeHistoryStore{},
@@ -263,7 +265,7 @@ func setup(t *testing.T, cfg *config.Config) *harness {
 	h.wechat.OpenIDs["code-b"] = "openid-b"
 	personimpl.Init(h.wechat, h.players, h.sessions, h.limiter, h.friends, personimpl.Options{
 		AppID: testAppID, SessionTTL: time.Hour, LoginRateLimit: 5, LoginRateWindow: time.Minute,
-		FriendTTL: time.Hour, MaxFriends: 100,
+		FriendTTL: time.Hour, MaxFriends: 100, ContentChecker: h.checker,
 		LocationResolver: h.locator, LocationRateLimit: 5, LocationRateWindow: time.Minute, LocationQPS: 100, LocationDailyLimit: 1000,
 	})
 	impl.Init(h.rank, 100, 10)
@@ -839,7 +841,7 @@ func TestEndToEndWithRedis(t *testing.T) {
 		repository_impl.NewRateLimiterRedis(client),
 		repository_impl.NewFriendRedisStorage(client),
 		personimpl.Options{AppID: testAppID, SessionTTL: time.Hour, LoginRateLimit: 5, LoginRateWindow: time.Minute,
-			FriendTTL: time.Hour, MaxFriends: 100,
+			FriendTTL: time.Hour, MaxFriends: 100, ContentChecker: h.checker,
 			LocationResolver: h.locator, LocationRateLimit: 5, LocationRateWindow: time.Minute, LocationQPS: 100, LocationDailyLimit: 1000})
 	impl.Init(repository_impl.NewRankRedisStorage(client), 100, 1)
 	runimpl.Init(repository_impl.NewRunRedisStorage(client), repository_impl.NewRateLimiterRedis(client),

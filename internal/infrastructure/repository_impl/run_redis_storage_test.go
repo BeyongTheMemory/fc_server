@@ -38,6 +38,9 @@ func TestRunClaimSubmission(t *testing.T) {
 	if err := s.Create(ctx, &entity.Run{ID: "r1", UserID: "wx_u"}, time.Hour); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
+	if run, err := s.Get(ctx, "r1"); err != nil || run.SubmittedFingerprint != "" {
+		t.Fatalf("Get before claim = (%+v, %v), want no submission", run, err)
+	}
 	steps := []struct {
 		fp   string
 		want repository.ClaimResult
@@ -55,6 +58,10 @@ func TestRunClaimSubmission(t *testing.T) {
 	}
 	if _, err := s.ClaimSubmission(ctx, "missing", "fp", 1); !errors.Is(err, repository.ErrRunNotFound) {
 		t.Errorf("missing run err = %v", err)
+	}
+	// 只读预检(specs/007 REQ-004)依赖 Get 返回已占用的成绩指纹
+	if run, err := s.Get(ctx, "r1"); err != nil || run.SubmittedFingerprint != "fp-a" {
+		t.Errorf("Get after claim = (%+v, %v), want submitted fp-a", run, err)
 	}
 }
 

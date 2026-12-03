@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 	"time"
 
 	"fc_server/internal/domain/record/entity"
@@ -67,11 +68,22 @@ DELETE FROM player_game_record
 WHERE user_id = ? AND client_run_id IS NOT NULL
   AND (created_at_ms < ? OR (created_at_ms = ? AND record_id < ?))`
 
-// 重建在线历史:每账号按新→旧取结构化摘要行,Go 侧每账号只保留前 100 条。
-const selectHistoryForRebuildSQL = `
-SELECT user_id, record_id, client_run_id, data, created_at_ms FROM player_game_record
+// 重建在线历史:按唯一键 (user_id, client_run_id) 游标分页读结构化摘要行(scanByCursor)。
+// 走 uk_user_client_run 范围扫描:client_run_id 为 NULL 的旧版行在索引内就被过滤,不回表;
+// 同一账号的行在结果中连续,Go 侧按新→旧排序后每账号只保留前 100 条。
+// FORCE INDEX 固定执行计划,避免优化器改选全表扫描 + filesort,让每页都重新排序整表。
+const (
+	selectHistoryColumns = `
+SELECT user_id, record_id, client_run_id, data, created_at_ms
+FROM player_game_record FORCE INDEX (uk_user_client_run)`
+	selectHistoryFirstPageSQL = selectHistoryColumns + `
 WHERE client_run_id IS NOT NULL
-ORDER BY user_id ASC, created_at_ms DESC, record_id DESC`
+ORDER BY user_id, client_run_id LIMIT ?`
+	selectHistoryNextPageSQL = selectHistoryColumns + `
+WHERE client_run_id IS NOT NULL
+  AND (user_id > ? OR (user_id = ? AND client_run_id > ?))
+ORDER BY user_id, client_run_id LIMIT ?`
+)
 
 // GameRecordSyncer 把 Redis 队列中的游戏记录批量追加进 MySQL(流程见 drainQueue),
 // 并在每批写入后把各账号的结构化历史摘要修剪到最近 100 条。
@@ -234,18 +246,23 @@ func (s *GameRecordSyncer) RebuildHistoryFromDB(ctx context.Context) (int, error
 	if err := s.ensureSchema(ctx); err != nil {
 		return 0, err
 	}
-	rows, err := s.db.QueryContext(ctx, selectHistoryForRebuildSQL)
-	if err != nil {
-		return 0, fmt.Errorf("query history records: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-
 	users := 0
-	currentUser := ""
+	currentUser, started := "", false
 	var batch []*entity.GameHistoryRecord
+	// flush 写入上一个账号:同一账号的行可能跨页,只在账号切换或读完时整体回填。
+	// 修剪与插入同事务,每账号结构化行不超过保留上限,batch 有界。
 	flush := func() error {
-		if currentUser == "" {
+		if !started {
 			return nil
+		}
+		sort.Slice(batch, func(i, j int) bool {
+			if batch[i].CreatedAtMs != batch[j].CreatedAtMs {
+				return batch[i].CreatedAtMs > batch[j].CreatedAtMs
+			}
+			return batch[i].ID > batch[j].ID
+		})
+		if len(batch) > repository_impl.GameHistoryRetention {
+			batch = batch[:repository_impl.GameHistoryRetention] // 超出保留上限的更旧行,等后台修剪删除
 		}
 		if err := s.history.RestoreUser(ctx, currentUser, batch); err != nil {
 			return err
@@ -253,26 +270,24 @@ func (s *GameRecordSyncer) RebuildHistoryFromDB(ctx context.Context) (int, error
 		users++
 		return nil
 	}
-	for rows.Next() {
+	err := scanByCursor(ctx, s.db, selectHistoryFirstPageSQL, selectHistoryNextPageSQL, func(rows *sql.Rows) ([]any, error) {
 		var userID, recordID, clientRunID, data string
 		var createdAtMs int64
 		if err := rows.Scan(&userID, &recordID, &clientRunID, &data, &createdAtMs); err != nil {
-			return users, fmt.Errorf("scan history record: %w", err)
+			return nil, fmt.Errorf("scan history record: %w", err)
 		}
-		if userID != currentUser {
+		if !started || userID != currentUser {
 			if err := flush(); err != nil {
-				return users, err
+				return nil, err
 			}
-			currentUser, batch = userID, nil
+			currentUser, started, batch = userID, true, nil
 		}
-		if len(batch) >= repository_impl.GameHistoryRetention {
-			continue // 超出保留上限的更旧行,等后台修剪删除
-		}
+		cursor := []any{userID, userID, clientRunID}
 		summary, err := repository_impl.DecodeGameHistorySummary([]byte(data))
 		if err != nil || summary.ClientRunID != clientRunID {
 			util.Logger().Error("game history rebuild: skipping malformed row",
 				zap.String("record_id", recordID), zap.String("user_id", userID), zap.Error(err))
-			continue
+			return cursor, nil
 		}
 		batch = append(batch, &entity.GameHistoryRecord{
 			ID:          recordID,
@@ -280,9 +295,10 @@ func (s *GameRecordSyncer) RebuildHistoryFromDB(ctx context.Context) (int, error
 			Summary:     summary,
 			CreatedAtMs: createdAtMs,
 		})
-	}
-	if err := rows.Err(); err != nil {
-		return users, fmt.Errorf("iterate history records: %w", err)
+		return cursor, nil
+	})
+	if err != nil {
+		return users, fmt.Errorf("rebuild history records: %w", err)
 	}
 	if err := flush(); err != nil {
 		return users, err

@@ -29,8 +29,15 @@ type UserApplication interface {
 	GetPlayer(ctx context.Context, userID string) (*entity.Person, error)
 	// GetPlayers 批量读取玩家资料(如排行榜展示头像昵称);不存在的 ID 不出现在结果中。
 	GetPlayers(ctx context.Context, userIDs []string) (map[string]*entity.Person, error)
-	// UpdateProfile 更新当前玩家的展示资料。
+	// UpdateProfile 校验格式、审核昵称(ReviewProfile)通过后保存当前玩家的展示资料。
 	UpdateProfile(ctx context.Context, userID string, profile vo.Profile) (*entity.Person, error)
+	// ReviewProfile 校验资料格式,并用玩家已保存的 OpenID 把昵称原文送微信审核(specs/007)。
+	// 不写任何数据;只有返回 nil 时,这份资料才能交给 SaveReviewedProfile 保存。
+	// 格式错误为 ErrInvalidProfile(不调用微信),拒绝为 provider.ErrContentRejected。
+	ReviewProfile(ctx context.Context, userID string, profile vo.Profile) error
+	// SaveReviewedProfile 原子保存已通过 ReviewProfile 的同一份资料;资料不变时不递增 revision。
+	// 调用方负责只传入刚审核通过的原文,用于需要在审核与保存之间插入其他步骤的流程(如成绩上报占票)。
+	SaveReviewedProfile(ctx context.Context, userID string, profile vo.Profile) (*entity.Person, error)
 	// SyncWechatFriends 解密 wx.getRelationFriendList 的数据并替换当前玩家的好友列表,
 	// code 必须是调用该接口之前新取的 wx.login code。返回保存的好友数。
 	SyncWechatFriends(ctx context.Context, userID, code, encryptedData, iv string) (int, error)

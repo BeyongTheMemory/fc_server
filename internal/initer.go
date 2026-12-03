@@ -79,6 +79,9 @@ func Init(cfg *config.Config) *App {
 			LoginRateWindow: cfg.LoginRateWindow,
 			FriendTTL:       30 * 24 * time.Hour,
 			MaxFriends:      1000,
+			// 取接口凭据沿用 WECHAT_HTTP_TIMEOUT;审核请求单独使用 1 秒级超时(specs/007)。
+			ContentChecker: wechat.NewContentChecker(cfg.WechatAppID, cfg.WechatAppSecret,
+				cfg.WechatHTTPTimeout, cfg.WechatContentCheckTimeout),
 
 			LocationResolver:        locationResolver,
 			LocationRateLimit:       cfg.LocationResolveLimit,

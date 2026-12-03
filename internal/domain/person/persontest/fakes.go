@@ -293,3 +293,51 @@ func (f *Friends) List(_ context.Context, userID string) ([]string, bool, error)
 	ids, ok := f.Data[userID]
 	return append([]string{}, ids...), ok, nil
 }
+
+// ContentCall 一次昵称审核调用的参数。
+type ContentCall struct {
+	OpenID   string
+	Nickname string
+}
+
+// FakeContentChecker 内存昵称审核:Rejected 中的昵称返回 ErrContentRejected,Err 非空时所有调用返回它。
+// Block 非空时调用会阻塞到其关闭(或 ctx 结束),用于构造并发场景。
+type FakeContentChecker struct {
+	mu       sync.Mutex
+	Rejected map[string]bool
+	Err      error
+	Block    chan struct{}
+	Calls    []ContentCall
+}
+
+func NewFakeContentChecker() *FakeContentChecker {
+	return &FakeContentChecker{Rejected: map[string]bool{}}
+}
+
+func (f *FakeContentChecker) CheckNickname(ctx context.Context, openID, nickname string) error {
+	f.mu.Lock()
+	f.Calls = append(f.Calls, ContentCall{OpenID: openID, Nickname: nickname})
+	block, err, rejected := f.Block, f.Err, f.Rejected[nickname]
+	f.mu.Unlock()
+	if block != nil {
+		select {
+		case <-block:
+		case <-ctx.Done():
+			return &provider.UpstreamError{Op: "fake_check", Kind: provider.ErrUpstreamTimeout}
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if rejected {
+		return &provider.UpstreamError{Op: "fake_check", Kind: provider.ErrContentRejected}
+	}
+	return nil
+}
+
+// CallCount 已发生的审核调用次数。
+func (f *FakeContentChecker) CallCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.Calls)
+}

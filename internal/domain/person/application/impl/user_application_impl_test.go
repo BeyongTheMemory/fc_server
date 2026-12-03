@@ -23,6 +23,7 @@ type fixture struct {
 	sessions *persontest.Sessions
 	limiter  *persontest.Limiter
 	friends  *persontest.Friends
+	checker  *persontest.FakeContentChecker
 	clock    time.Time
 }
 
@@ -34,6 +35,7 @@ func newFixture(t *testing.T) *fixture {
 		sessions: persontest.NewSessions(),
 		limiter:  persontest.NewLimiter(),
 		friends:  persontest.NewFriends(),
+		checker:  persontest.NewFakeContentChecker(),
 		clock:    time.Unix(1_800_000_000, 0),
 	}
 	f.sessions.Now = func() time.Time { return f.clock }
@@ -44,6 +46,7 @@ func newFixture(t *testing.T) *fixture {
 		LoginRateWindow: time.Minute,
 		FriendTTL:       30 * 24 * time.Hour,
 		MaxFriends:      3,
+		ContentChecker:  f.checker,
 	})
 	f.app.now = func() time.Time { return f.clock }
 	f.wechat.OpenIDs["code-a1"] = "openid-a"

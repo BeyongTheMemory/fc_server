@@ -29,16 +29,18 @@ type Config struct {
 	RebuildRankFromDB bool
 
 	// 认证相关配置(specs/002):解析失败不回退默认值,由 Validate 报告。
-	WechatAppID         string
-	WechatAppSecret     string
-	WechatHTTPTimeout   time.Duration
-	AuthSessionTTL      time.Duration
-	LoginRateLimit      int           // 每个来源 IP 在一个窗口内允许的登录尝试次数
-	LoginRateWindow     time.Duration // 登录限流窗口
-	TrustedProxies      []string      // 可信反向代理(IP/CIDR);为空时只信任直连地址
-	CORSAllowOrigins    []string      // H5 预览跨域白名单;为空时不处理跨域
-	RebuildPlayerFromDB bool
-	GameRecordQueueMax  int // 游戏记录、成就各自在 Redis 中等待写入 MySQL 的最大积压条数
+	WechatAppID       string
+	WechatAppSecret   string
+	WechatHTTPTimeout time.Duration
+	// WechatContentCheckTimeout 单次昵称审核(gameMsgSecCheck)请求超时,微信建议 1 秒(specs/007)。
+	WechatContentCheckTimeout time.Duration
+	AuthSessionTTL            time.Duration
+	LoginRateLimit            int           // 每个来源 IP 在一个窗口内允许的登录尝试次数
+	LoginRateWindow           time.Duration // 登录限流窗口
+	TrustedProxies            []string      // 可信反向代理(IP/CIDR);为空时只信任直连地址
+	CORSAllowOrigins          []string      // H5 预览跨域白名单;为空时不处理跨域
+	RebuildPlayerFromDB       bool
+	GameRecordQueueMax        int // 游戏记录、成就各自在 Redis 中等待写入 MySQL 的最大积压条数
 
 	RebuildGameHistoryFromDB bool // 启动时从 MySQL 回填每账号最近 100 条历史摘要(specs/006 恢复路径)
 
@@ -86,6 +88,7 @@ func Load() *Config {
 		CORSAllowOrigins: getList("CORS_ALLOW_ORIGINS"),
 	}
 	c.WechatHTTPTimeout = c.strictDuration("WECHAT_HTTP_TIMEOUT", 5*time.Second)
+	c.WechatContentCheckTimeout = c.strictDuration("WECHAT_CONTENT_CHECK_TIMEOUT", time.Second)
 	c.AuthSessionTTL = c.strictDuration("AUTH_SESSION_TTL", 168*time.Hour)
 	c.LoginRateLimit = c.strictInt("LOGIN_RATE_LIMIT", 20)
 	c.LoginRateWindow = c.strictDuration("LOGIN_RATE_WINDOW", time.Minute)
@@ -124,6 +127,9 @@ func (c *Config) Validate() error {
 	}
 	if c.WechatHTTPTimeout <= 0 {
 		errs = append(errs, errors.New("WECHAT_HTTP_TIMEOUT must be positive"))
+	}
+	if c.WechatContentCheckTimeout <= 0 {
+		errs = append(errs, errors.New("WECHAT_CONTENT_CHECK_TIMEOUT must be positive"))
 	}
 	if c.AuthSessionTTL < minSessionTTL || c.AuthSessionTTL > maxSessionTTL {
 		errs = append(errs, fmt.Errorf("AUTH_SESSION_TTL must be between %v and %v", minSessionTTL, maxSessionTTL))
