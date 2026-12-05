@@ -35,7 +35,7 @@ go run .
 
 | 变量 | 来源 | 说明 |
 |---|---|---|
-| `MYSQL_ADDRESS` / `MYSQL_USERNAME` / `MYSQL_PASSWORD` | 云托管自动注入 | 服务据此拼出连接(utf8mb4);库名取 `MYSQL_DATABASE`,默认 `fc`。库不存在时启动时自动创建,4 张表在第一轮同步时自动创建(也可手动执行 `deploy/schema.sql`) |
+| `MYSQL_ADDRESS` / `MYSQL_USERNAME` / `MYSQL_PASSWORD` | 云托管自动注入 | 服务据此拼出连接(utf8mb4);库名取 `MYSQL_DATABASE`,默认 `fc`。库不存在时启动时自动创建,4 张表在第一轮同步时自动创建(也可手动执行 `deploy/schema.sql`)。**已有表的结构变更不会自动执行**:服务只核对结构,不符时同步报错并在日志里指出要执行的 `deploy/migrations/` 脚本 |
 | `WECHAT_APP_ID` / `WECHAT_APP_SECRET` | **需手动添加** | 小游戏 AppID 与 AppSecret,缺失则服务拒绝启动 |
 | `REDIS_ADDR` / `REDIS_PASSWORD` | **需手动添加** | 云托管不提供 Redis,需购买**腾讯云数据库 Redis**,地域与云托管环境相同(如 ap-shanghai),并放在云托管环境所在的 VPC 内,填内网地址,如 `10.0.0.12:6379`。缺失则服务启动失败 |
 | 其余 | 可选 | 见下表,如 `LEADERBOARD_HIDDEN`、`MIN_SECONDS_PER_STAGE` |
@@ -65,7 +65,7 @@ go run .
 | `LOCATION_DAILY_LIMIT` | `6000` | 全局每日(北京时间)最多调用地图服务次数,对应 Key 的日配额;用完返回 503 |
 | `LEADERBOARD_HIDDEN` | `false` | `true` 时 `fetch_rank` 返回 `hidden:true` 且不返回任何榜单,前端隐藏整个排行榜(改后需重启) |
 | `REGION_MIN_PLAYERS` | `10` | 城市榜至少需要的人数,不足时地榜显示省份榜;`0` 表示总用城市榜 |
-| `REBUILD_RANK_FROM_DB` | `false` | `true` 时启动前从 MySQL 重建 Redis 榜单 |
+| `REBUILD_RANK_FROM_DB` | `false` | `true` 时启动前从 MySQL 重建 Redis 榜单(与 `POST /admin/rank/rebuild` 相同,周/月榜尽力恢复) |
 | `WECHAT_APP_ID` | **必填** | 小游戏 AppID |
 | `WECHAT_APP_SECRET` | **必填** | 小游戏 AppSecret,不得写入源码/文档/前端 |
 | `WECHAT_HTTP_TIMEOUT` | `5s` | code2Session 超时 |
@@ -83,6 +83,8 @@ go run .
 | `GAME_RECORD_QUEUE_MAX` | `100000` | 游戏记录、成就各自在 Redis 中等待写入 MySQL 的最大积压条数,满了返回 503 |
 | `REBUILD_PLAYER_FROM_DB` | `false` | `true` 时启动前从 MySQL 按版本恢复玩家资料(Redis 丢失后、开放登录前使用) |
 | `REBUILD_GAME_HISTORY_FROM_DB` | `false` | `true` 时启动前从 MySQL 回填每个玩家最近 100 局历史摘要(Redis 丢失后使用) |
+| `ADMIN_DATE` | (空) | 管理员接口允许调用的日期,`YYYY-MM-DD`(北京时间);只有当天可用。为空时 `/admin/*` 返回 404。见下方「管理员接口 SOP」 |
+| `ADMIN_PASSWORD` | (空) | 管理员接口密码,至少 16 个字符;为空时 `/admin/*` 返回 404。不得写入源码/文档/前端 |
 
 认证类变量写错(如 `AUTH_SESSION_TTL=abc`)会让启动失败,而不是静默回退默认值。
 
@@ -178,7 +180,7 @@ curl -s -X POST localhost:8081/game_records -H "Authorization: Bearer $TOKEN" -H
 curl -s "localhost:8081/game_records?limit=20" -H "Authorization: Bearer $TOKEN"
 ```
 
-→ `{"code":200,"data":{"records":[{"record_id":"…","client_run_id":"m5v8v8q0-1","created_at_ms":…,"finished_at_ms":…,"mode":"ranked","outcome":"stopped","stage":12,"stage_name":"大乘 - 圆满","total_cultivation":"864000"}],"next_cursor":"…","has_more":true},"msg":""}`。只查当前登录玩家,按服务端接收时间新→旧;`limit` 默认 20、最大 50,下一页把 `next_cursor` 作为 `cursor` 传回,最多翻到最近 100 局。只返回结构化摘要,旧版任意 JSON 记录不出现在这里。在线查询只读 Redis;Redis 数据丢失时可用 `REBUILD_GAME_HISTORY_FROM_DB=true` 启动,从 MySQL 回填。
+→ `{"code":200,"data":{"records":[{"record_id":"…","client_run_id":"m5v8v8q0-1","created_at_ms":…,"finished_at_ms":…,"mode":"ranked","outcome":"stopped","stage":12,"stage_name":"大乘 - 圆满","total_cultivation":"864000"}],"next_cursor":"…","has_more":true},"msg":""}`。只查当前登录玩家,按服务端接收时间新→旧;`limit` 默认 20、最大 50,下一页把 `next_cursor` 作为 `cursor` 传回,最多翻到最近 100 局。只返回结构化摘要,旧版任意 JSON 记录不出现在这里。在线查询只读 Redis;Redis 数据丢失时可用 `REBUILD_GAME_HISTORY_FROM_DB=true` 启动,从 MySQL 回填。MySQL `player_game_record` 中超出 100 局的摘要只做软删除(`status` 置为 1,`updated_at_ms` 记修剪时刻,行保留),回填只读 `status = 0` 的行。
 
 ### POST /upload_achievement(需要 token)
 
@@ -189,6 +191,59 @@ curl -s -X POST localhost:8081/upload_achievement -H "Authorization: Bearer $TOK
 → `{"code":200,"data":{"achievement_id":"daluo_10","newly_unlocked":true,"unlocked_at_ms":1793380000000},"msg":""}`。重复上传返回 `newly_unlocked:false` 与首次解锁时间,可安全重试。完整契约见 [specs/004](specs/004-achievement/contracts/http-api.md)。
 
 > 排行榜接口需要 token,请求不带地区(地区由 `/location/resolve` 保存在服务端)。客户端接入要求见 [契约](specs/002-wechat-login/contracts/http-api.md) 与 `internal/processor/dto` 中各 DTO 的注释。
+
+## 管理员接口 SOP
+
+所有管理员接口都挂在 `/admin` 下,由同一个中间件 `middleware.RequireAdmin` 校验,新增管理员接口也必须放进这个路由组。请求头要带:
+
+| 请求头 | 取值 |
+|---|---|
+| `X-Admin-Date` | 与机器配置 `ADMIN_DATE` 相同的日期,如 `2026-12-05` |
+| `X-Admin-Password` | 与机器配置 `ADMIN_PASSWORD` 相同的密码 |
+
+只有日期、密码都与配置一致,并且服务器当天(北京时间)就是 `ADMIN_DATE` 时才执行;否则返回 403(不提示是哪一项不对)。任一配置为空返回 404。每个来源 IP 每小时最多调用 10 次,超出返回 429。调用开始与结果写 info 日志(含 `client_ip`,不含密码)。
+
+操作步骤:
+
+1. 平时只配置 `ADMIN_PASSWORD`(随机生成,至少 16 位),`ADMIN_DATE` 留空,管理员接口处于关闭状态。
+2. 要操作的当天,把 `ADMIN_DATE` 设为当天日期并重启(云托管改环境变量会重新发版)。
+3. 调用接口,核对返回结果与日志。
+4. 操作完把 `ADMIN_DATE` 清空并重启;即使忘了,过了当天接口也会自动失效。
+
+删除类管理员接口只做软删除,不删表、不硬删除 MySQL 数据:表上的 `status` 列 0 为正常、1 为已删除,删除时刻记在 `updated_at_ms`。
+
+### POST /admin/rank/reset(管理员)
+
+清空全部排行榜,重新开始:
+
+- Redis:删除全部 `lb:*`,即天榜、地榜的总/月/周榜,以及玩家的最好成绩元数据(周/月榜只在 Redis 中,清掉后不可恢复)
+- MySQL:`user_best_score` **软删除**,当前成绩行的 `status` 置为 1(已删除),`updated_at_ms` 记清榜时刻(毫秒),行保留在表里;同步与重建只读 `status = 0` 的行,所以旧成绩不会被重建回来
+- 不动:玩家资料、登录会话、好友、对局票、游戏记录与历史、成就
+
+服务不用停。清榜期间成绩上报最多等 5 秒,仍未完成返回 503(客户端可以用同一张对局票重试);另一次清榜正在进行时返回 409。中途失败返回 5xx,再调一次即可(已清掉的部分不受影响)。
+
+```bash
+curl -s -X POST https://<host>/admin/rank/reset -H "X-Admin-Date: $(TZ=Asia/Shanghai date +%F)" -H "X-Admin-Password: $ADMIN_PASSWORD"
+```
+
+→ `{"code":200,"data":{"reset_at_ms":1796457600000,"redis_keys_deleted":1234,"mysql_enabled":true,"mysql_soft_deleted":456},"msg":""}`
+
+查看被清掉的成绩:`SELECT * FROM user_best_score WHERE status = 1 AND updated_at_ms = <reset_at_ms>`。
+
+### POST /admin/rank/rebuild(管理员)
+
+从 MySQL `user_best_score` 的当前成绩(`status = 0`)重建 Redis 排行榜,用于 Redis 数据丢失后恢复:
+
+- 总榜(天榜、地榜):全量恢复
+- 周榜/月榜:**尽力恢复**。MySQL 只存每人的历史最好成绩及其达成时间,达成时间在本周/本月的玩家会回到本周/本月榜;本周/本月打过但没刷新个人纪录的玩家,MySQL 里没有这期成绩,恢复不了。往期周/月榜不恢复
+- 只升不降、不改昵称、不标脏,服务不用停,可以重复调用;已被清榜软删除的成绩不会恢复
+- 重建期间发生清榜时中止并返回 503,清榜完成后再调;未配置 MySQL 返回 409
+
+```bash
+curl -s -X POST https://<host>/admin/rank/rebuild -H "X-Admin-Date: $(TZ=Asia/Shanghai date +%F)" -H "X-Admin-Password: $ADMIN_PASSWORD"
+```
+
+→ `{"code":200,"data":{"players_restored":1234,"weekly_restored":56,"monthly_restored":210},"msg":""}`
 
 ## 测试
 

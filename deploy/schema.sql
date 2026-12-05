@@ -1,12 +1,13 @@
--- fc_server 建库建表(与代码中的建表语句一致,可重复执行)
+-- fc_server 建库建表(与代码中的建表语句一致,可重复执行;只用于新库,已有库的结构变更见 deploy/migrations/)
 -- 用法:在能访问数据库内网地址的服务器上执行
 --   mysql -h <数据库地址> -u <用户名> -p --default-character-set=utf8mb4 < schema.sql
 
 CREATE DATABASE IF NOT EXISTS fc DEFAULT CHARACTER SET utf8mb4;
 USE fc;
 
--- 排行榜最好成绩(每人一行)
+-- 排行榜最好成绩:status=0 为当前成绩(每人一行,由 uk_active_user 保证);管理员清榜时软删除(status=1,updated_at_ms 记清榜时刻),行保留
 CREATE TABLE IF NOT EXISTS user_best_score (
+  id                BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   user_id           VARCHAR(64)  NOT NULL,
   user_name         VARCHAR(64)  NOT NULL DEFAULT '',
   stage             BIGINT       NOT NULL,
@@ -20,7 +21,12 @@ CREATE TABLE IF NOT EXISTS user_best_score (
   city              VARCHAR(64)  NOT NULL DEFAULT '',
   updated_at        TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP
                                  ON UPDATE CURRENT_TIMESTAMP,
-  PRIMARY KEY (user_id)
+  status            TINYINT      NOT NULL DEFAULT 0 COMMENT '0 正常 1 已删除(清榜软删除)',
+  updated_at_ms     BIGINT       NOT NULL DEFAULT 0 COMMENT '最近一次写入或状态变更时刻(Unix 毫秒)',
+  active_user_id    VARCHAR(64)  AS (IF(status = 0, user_id, NULL)) STORED COMMENT '仅正常行非空,用于每人一行当前成绩的唯一约束',
+  PRIMARY KEY (id),
+  UNIQUE KEY uk_active_user (active_user_id),
+  KEY idx_status_user (status, user_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- 玩家资料(微信身份、昵称头像、服务端解析的省市;不保存坐标)
@@ -44,8 +50,9 @@ CREATE TABLE IF NOT EXISTS player_profile (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 -- 游戏记录(一人多条,只追加)。client_run_id 仅结构化历史摘要(specs/006)非空:
--- (user_id, client_run_id) 唯一用于保留窗口内幂等,历史摘要每账号只保留最近 100 条(后台修剪)。
--- 已有的旧表由服务端启动时自动 ALTER 补齐该列与索引(sync/game_record_mysql_sync.go)。
+-- 在线行(status=0)按 (user_id, client_run_id) 唯一(uk_user_active_run)。历史摘要每账号在线保留最近 100 条:
+-- 后台修剪把更旧的行软删除(status=1,updated_at_ms 记修剪时刻),行保留。
+-- 已有的旧表不会被服务自动修改,结构变更见 deploy/migrations/。
 CREATE TABLE IF NOT EXISTS player_game_record (
   id            BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   record_id     CHAR(32)        NOT NULL,
@@ -54,11 +61,14 @@ CREATE TABLE IF NOT EXISTS player_game_record (
   created_at_ms BIGINT          NOT NULL,
   client_ip     VARCHAR(45)     NOT NULL DEFAULT '',
   client_run_id VARCHAR(96)     NULL,
+  status        TINYINT         NOT NULL DEFAULT 0 COMMENT '0 正常 1 已删除(超出 100 局保留窗口的历史摘要)',
+  updated_at_ms BIGINT          NOT NULL DEFAULT 0 COMMENT '写入或状态变更时刻(Unix 毫秒)',
+  active_client_run_id VARCHAR(96) AS (IF(status = 0, client_run_id, NULL)) STORED COMMENT '仅正常行非空,用于在线历史按对局 ID 去重',
   PRIMARY KEY (id),
   UNIQUE KEY uk_record_id (record_id),
   KEY idx_user_created (user_id, created_at_ms),
-  UNIQUE KEY uk_user_client_run (user_id, client_run_id),
-  KEY idx_user_history_order (user_id, created_at_ms, record_id)
+  UNIQUE KEY uk_user_active_run (user_id, active_client_run_id),
+  KEY idx_user_history_order (user_id, status, created_at_ms, record_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 -- 成就(每人每项一行,保留首次解锁)

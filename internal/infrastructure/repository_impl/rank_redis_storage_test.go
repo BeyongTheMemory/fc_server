@@ -2,6 +2,7 @@ package repository_impl
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -256,7 +257,7 @@ func TestEqualScoreEarlierAchieverRanksFirst(t *testing.T) {
 		id string
 		at int64
 	}{{"u_late", 2000}, {"u_early", 1000}} {
-		if _, _, err := s.uploadBest(ctx, locFull, &vo.UserInfo{UserId: u.id}, sc(5, 5, 5), "", u.at, "", "", false); err != nil {
+		if _, _, err := s.uploadBest(ctx, locFull, &vo.UserInfo{UserId: u.id}, sc(5, 5, 5), "", u.at, "", "", false, ""); err != nil {
 			t.Fatalf("uploadBest: %v", err)
 		}
 	}
@@ -318,7 +319,7 @@ func TestGetMemberBests(t *testing.T) {
 	mustUpload(t, s, locFull, &vo.UserInfo{UserId: "u_1", UserName: "one"}, sc(3, 2, 1))
 	mustUpload(t, s, locFull, &vo.UserInfo{UserId: "u_2", UserName: "two"}, sc(4, 0, 0))
 	// u_old 只有很久以前那一周的成绩
-	if _, _, err := s.uploadBest(ctx, locFull, &vo.UserInfo{UserId: "u_old"}, sc(9, 9, 9), "", 1_600_000_000, "2020-W01", "2020-01", false); err != nil {
+	if _, _, err := s.uploadBest(ctx, locFull, &vo.UserInfo{UserId: "u_old"}, sc(9, 9, 9), "", 1_600_000_000, "2020-W01", "2020-01", false, ""); err != nil {
 		t.Fatalf("seed old window: %v", err)
 	}
 
@@ -371,9 +372,9 @@ func TestRestoreBestKeepsTimeSkipsDirtyAndWindows(t *testing.T) {
 	ctx := context.Background()
 	ub := &UserBest{UserId: "u_r", UserName: "恢复者", Score: sc(7, 70, 700), AchievedAt: 1700000000,
 		Province: "浙江省", City: "杭州市"}
-	for i := 0; i < 2; i++ { // 重放幂等
-		if err := s.RestoreBest(ctx, ub); err != nil {
-			t.Fatalf("RestoreBest: %v", err)
+	for i := 0; i < 2; i++ { // 重放幂等;达成时间不在当期周/月,不写窗口榜
+		if week, month, err := s.RestoreBest(ctx, ub, 0, time.Now()); err != nil || week || month {
+			t.Fatalf("RestoreBest = (%v, %v, %v)", week, month, err)
 		}
 	}
 	got, ok, err := s.GetUserBest(ctx, "u_r")
@@ -388,6 +389,76 @@ func TestRestoreBestKeepsTimeSkipsDirtyAndWindows(t *testing.T) {
 	}
 	if keys := s.Client().Keys(ctx, "lb:w:*").Val(); len(keys) != 0 {
 		t.Errorf("restore must not create window boards: %v", keys)
+	}
+}
+
+// 重建尽力恢复周/月榜:达成时间在当期周/月的最好成绩写入当期周/月榜;更早的只进总榜。
+func TestRestoreBestFillsCurrentWindows(t *testing.T) {
+	s := newTestStorage(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, cnZone) // 周三,2026-W50(12-07 至 12-13)
+	thisWeek := &UserBest{UserId: "u_w", UserName: "本周", Score: sc(9, 9, 9), AchievedAt: now.Add(-24 * time.Hour).Unix(), Province: "浙江省", City: "杭州市"}
+	thisMonth := &UserBest{UserId: "u_m", UserName: "本月", Score: sc(8, 8, 8), AchievedAt: time.Date(2026, 12, 1, 9, 0, 0, 0, cnZone).Unix(), Province: "浙江省", City: "杭州市"}
+	older := &UserBest{UserId: "u_o", UserName: "上月", Score: sc(7, 7, 7), AchievedAt: time.Date(2026, 11, 30, 9, 0, 0, 0, cnZone).Unix(), Province: "浙江省", City: "杭州市"}
+	for _, c := range []struct {
+		ub          *UserBest
+		week, month bool
+	}{{thisWeek, true, true}, {thisMonth, false, true}, {older, false, false}} {
+		week, month, err := s.RestoreBest(ctx, c.ub, 0, now)
+		if err != nil || week != c.week || month != c.month {
+			t.Errorf("%s: RestoreBest = (%v, %v, %v), want (%v, %v)", c.ub.UserId, week, month, err, c.week, c.month)
+		}
+	}
+	if ids := membersOf(t, s, "lb:w:2026-W50:global"); len(ids) != 1 || ids[0] != "u_w" {
+		t.Errorf("week board = %v, want [u_w]", ids)
+	}
+	if ids := membersOf(t, s, "lb:m:2026-12:city:浙江省|杭州市"); len(ids) != 2 {
+		t.Errorf("month city board = %v, want u_w and u_m", ids)
+	}
+	if ids := membersOf(t, s, "lb:global"); len(ids) != 3 {
+		t.Errorf("all-time board = %v, want 3", ids)
+	}
+	if ttl := s.Client().TTL(ctx, "lb:w:2026-W50:global").Val(); ttl <= 0 {
+		t.Errorf("week board ttl = %v, want expiring", ttl)
+	}
+}
+
+// 重建不覆盖 Redis 里更新的昵称;清榜期间或期间清过榜(代数变化)时不写入。
+func TestRestoreBestRespectsNameAndResetGeneration(t *testing.T) {
+	s := newTestStorage(t)
+	ctx := context.Background()
+	mustUpload(t, s, locFull, &vo.UserInfo{UserId: "u_a", UserName: "新昵称"}, sc(5, 0, 0))
+	_, _ = s.PopDirty(ctx, 10)
+	stale := &UserBest{UserId: "u_a", UserName: "旧昵称", Score: sc(5, 0, 0), AchievedAt: 1700000000, Province: "浙江省", City: "杭州市"}
+	if _, _, err := s.RestoreBest(ctx, stale, 0, time.Now()); err != nil {
+		t.Fatalf("RestoreBest: %v", err)
+	}
+	if got, _, _ := s.GetUserBest(ctx, "u_a"); got.UserName != "新昵称" {
+		t.Errorf("name = %q, restore must not overwrite a newer name", got.UserName)
+	}
+	if n := s.Client().SCard(ctx, "lb:dirty").Val(); n != 0 {
+		t.Errorf("restore must not mark dirty, card = %d", n)
+	}
+
+	gone := &UserBest{UserId: "u_gone", UserName: "清榜前", Score: sc(9, 0, 0), AchievedAt: 1700000000}
+	if err := s.Client().Set(ctx, keyResetGen, 3, 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.RestoreBest(ctx, gone, 2, time.Now()); !errors.Is(err, repository.ErrRankResetting) {
+		t.Errorf("stale generation err = %v, want ErrRankResetting", err)
+	}
+	if ok, _ := s.AcquireResetLock(ctx, "tok", time.Minute); !ok {
+		t.Fatal("acquire lock")
+	}
+	if _, _, err := s.RestoreBest(ctx, gone, 4, time.Now()); !errors.Is(err, repository.ErrRankResetting) {
+		t.Errorf("during reset err = %v, want ErrRankResetting", err)
+	}
+	_ = s.ReleaseResetLock(ctx, "tok")
+	if n := s.Client().Exists(ctx, "lb:user:u_gone").Val(); n != 0 {
+		t.Errorf("rejected restore wrote data")
+	}
+	if _, _, err := s.RestoreBest(ctx, gone, 4, time.Now()); err != nil {
+		t.Errorf("restore with current generation: %v", err)
 	}
 }
 
@@ -442,7 +513,7 @@ func TestWindowBestIndependentOfAllTime(t *testing.T) {
 	ctx := context.Background()
 	up := func(score vo.Score, wWin string) bool {
 		t.Helper()
-		updated, _, err := s.uploadBest(ctx, locFull, userA, score, "", 1700000000, wWin, "2026-01", true)
+		updated, _, err := s.uploadBest(ctx, locFull, userA, score, "", 1700000000, wWin, "2026-01", true, "")
 		if err != nil {
 			t.Fatalf("uploadBest: %v", err)
 		}
@@ -481,10 +552,10 @@ func TestWindowRegionMoveCleansSameWindow(t *testing.T) {
 	s := newTestStorage(t)
 	ctx := context.Background()
 	locB := &vo.Location{Province: "上海市", City: "上海市"}
-	if _, _, err := s.uploadBest(ctx, locFull, userA, sc(1, 0, 0), "", 1700000000, "2026-W01", "2026-01", true); err != nil {
+	if _, _, err := s.uploadBest(ctx, locFull, userA, sc(1, 0, 0), "", 1700000000, "2026-W01", "2026-01", true, ""); err != nil {
 		t.Fatalf("uploadBest: %v", err)
 	}
-	if _, _, err := s.uploadBest(ctx, locB, userA, sc(2, 0, 0), "", 1700000100, "2026-W01", "2026-01", true); err != nil {
+	if _, _, err := s.uploadBest(ctx, locB, userA, sc(2, 0, 0), "", 1700000100, "2026-W01", "2026-01", true, ""); err != nil {
 		t.Fatalf("uploadBest: %v", err)
 	}
 	if ids := membersOf(t, s, "lb:w:2026-W01:prov:浙江省"); len(ids) != 0 {

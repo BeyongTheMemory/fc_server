@@ -72,8 +72,10 @@ func TestGameRecordSyncAppendsAndDrainsQueue(t *testing.T) {
 		t.Errorf("queue len after sync = %d, want 0", n)
 	}
 	var ip string
-	if err := db.QueryRowContext(ctx, "SELECT client_ip FROM player_game_record LIMIT 1").Scan(&ip); err != nil || ip != "2001:db8::1" {
-		t.Errorf("client_ip = %q (%v)", ip, err)
+	var status, updatedAtMs int64
+	if err := db.QueryRowContext(ctx, "SELECT client_ip, status, updated_at_ms FROM player_game_record LIMIT 1").Scan(&ip, &status, &updatedAtMs); err != nil ||
+		ip != "2001:db8::1" || status != 0 || updatedAtMs <= 0 {
+		t.Errorf("client_ip/status/updated_at_ms = %q/%d/%d (%v)", ip, status, updatedAtMs, err)
 	}
 }
 
@@ -142,20 +144,44 @@ func historyRow(t *testing.T, id, user, runID string, at int64, stage int64) *en
 	return r
 }
 
+// countHistoryRows 在线(未软删除)的结构化摘要行数。
 func countHistoryRows(t *testing.T, db *sql.DB, userID string) int {
 	t.Helper()
 	var n int
 	if err := db.QueryRowContext(context.Background(),
-		"SELECT COUNT(*) FROM player_game_record WHERE user_id = ? AND client_run_id IS NOT NULL", userID).Scan(&n); err != nil {
+		"SELECT COUNT(*) FROM player_game_record WHERE user_id = ? AND client_run_id IS NOT NULL AND status = 0", userID).Scan(&n); err != nil {
 		t.Fatalf("count history: %v", err)
 	}
 	return n
+}
+
+// softDeletedRunIDs 被修剪软删除(status=1)的对局 ID(按对局 ID 排序)及其 updated_at_ms(删除时刻)。
+func softDeletedRunIDs(t *testing.T, db *sql.DB, userID string) ([]string, []int64) {
+	t.Helper()
+	rows, err := db.QueryContext(context.Background(), `SELECT client_run_id, updated_at_ms FROM player_game_record
+WHERE user_id = ? AND status = 1 ORDER BY client_run_id, updated_at_ms`, userID)
+	if err != nil {
+		t.Fatalf("query soft-deleted: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var ids []string
+	var at []int64
+	for rows.Next() {
+		var id string
+		var d int64
+		if err := rows.Scan(&id, &d); err != nil {
+			t.Fatal(err)
+		}
+		ids, at = append(ids, id), append(at, d)
+	}
+	return ids, at
 }
 
 func TestGameHistoryPrunedToRetentionLegacyRowsKept(t *testing.T) {
 	gs, _, db := newTestGameRecordSyncer(t)
 	ctx := context.Background()
 	retention := repository_impl.GameHistoryRetention
+	gs.now = func() time.Time { return time.UnixMilli(1793900000123) }
 
 	var batch []*entity.GameRecord
 	batch = append(batch, gameRec("legacy1", "wx_a", `{"stage":1}`, 1)) // 旧版记录,最旧也不能被修剪
@@ -170,12 +196,22 @@ func TestGameHistoryPrunedToRetentionLegacyRowsKept(t *testing.T) {
 	if n := countHistoryRows(t, db, "wx_a"); n != retention {
 		t.Errorf("history rows = %d, want %d", n, retention)
 	}
-	if n := countRecords(t, db, "wx_a"); n != retention+1 {
-		t.Errorf("all rows = %d, want %d (history + legacy)", n, retention+1)
+	// 超出保留窗口的 5 条软删除,行仍在表里
+	if n := countRecords(t, db, "wx_a"); n != retention+5+1 {
+		t.Errorf("all rows = %d, want %d (history + soft-deleted + legacy)", n, retention+5+1)
+	}
+	ids, at := softDeletedRunIDs(t, db, "wx_a")
+	if strings.Join(ids, ",") != "run-1,run-2,run-3,run-4,run-5" {
+		t.Errorf("soft-deleted runs = %v, want run-1..run-5", ids)
+	}
+	for _, d := range at {
+		if d != 1793900000123 {
+			t.Errorf("updated_at_ms = %d, want prune time 1793900000123", d)
+		}
 	}
 	var oldest string
 	if err := db.QueryRowContext(ctx, `SELECT client_run_id FROM player_game_record
-		WHERE user_id = 'wx_a' AND client_run_id IS NOT NULL ORDER BY created_at_ms ASC LIMIT 1`).Scan(&oldest); err != nil || oldest != "run-6" {
+		WHERE user_id = 'wx_a' AND client_run_id IS NOT NULL AND status = 0 ORDER BY created_at_ms ASC LIMIT 1`).Scan(&oldest); err != nil || oldest != "run-6" {
 		t.Errorf("oldest kept = %q (%v), want run-6", oldest, err)
 	}
 	if n := countHistoryRows(t, db, "wx_b"); n != 1 {
@@ -209,46 +245,58 @@ func TestGameHistoryReuploadAfterEvictionReplacesRow(t *testing.T) {
 	}
 }
 
-func TestGameRecordSchemaMigratesLegacyTable(t *testing.T) {
+// 对局 ID 在 MySQL 中已被修剪软删除后重新接收:新增一行在线记录,软删除的旧行保留不变;
+// 新记录挤出窗口的下一条也软删除。
+func TestGameHistoryReuploadAfterPruneKeepsSoftDeletedRow(t *testing.T) {
 	gs, _, db := newTestGameRecordSyncer(t)
 	ctx := context.Background()
-	// 还原成 003 时期的表结构并留一条旧数据
-	if _, err := db.ExecContext(ctx, "DROP TABLE player_game_record"); err != nil {
-		t.Fatal(err)
+	retention := repository_impl.GameHistoryRetention
+	gs.now = func() time.Time { return time.UnixMilli(1000000) }
+	var batch []*entity.GameRecord
+	for i := 1; i <= retention+1; i++ {
+		batch = append(batch, historyRow(t, fmt.Sprintf("h%d", i), "wx_a", fmt.Sprintf("run-%03d", i), int64(1000+i), int64(i)))
 	}
-	legacyDDL := strings.NewReplacer(
-		"  client_run_id VARCHAR(96)     NULL,\n", "",
-		",\n  UNIQUE KEY uk_user_client_run (user_id, client_run_id),\n  KEY idx_user_history_order (user_id, created_at_ms, record_id)", "",
-	).Replace(createGameRecordTableDDL)
-	if strings.Contains(legacyDDL, "client_run_id") {
-		t.Fatalf("legacy DDL still mentions client_run_id:\n%s", legacyDDL)
+	if _, err := gs.insertBatch(ctx, batch); err != nil {
+		t.Fatalf("insertBatch: %v", err)
 	}
-	if _, err := db.ExecContext(ctx, legacyDDL); err != nil {
-		t.Fatalf("create legacy table: %v", err)
-	}
-	if _, err := db.ExecContext(ctx, "INSERT INTO player_game_record (record_id, user_id, data, created_at_ms) VALUES (?, 'wx_a', '{}', 1)",
-		fmt.Sprintf("%032s", "legacy")); err != nil {
-		t.Fatal(err)
+	if ids, _ := softDeletedRunIDs(t, db, "wx_a"); len(ids) != 1 || ids[0] != "run-001" {
+		t.Fatalf("soft-deleted after first prune = %v, want [run-001]", ids)
 	}
 
-	gs.schemaReady = false
-	if err := gs.ensureSchema(ctx); err != nil {
-		t.Fatalf("migrate: %v", err)
+	gs.now = func() time.Time { return time.UnixMilli(2000000) }
+	again := historyRow(t, "again", "wx_a", "run-001", 9000, 99)
+	if _, err := gs.insertBatch(ctx, []*entity.GameRecord{again}); err != nil {
+		t.Fatalf("re-upload: %v", err)
 	}
-	gs.schemaReady = false
-	if err := gs.ensureSchema(ctx); err != nil {
-		t.Fatalf("second ensureSchema must be a no-op: %v", err)
+	if n := countHistoryRows(t, db, "wx_a"); n != retention {
+		t.Errorf("live history = %d, want %d", n, retention)
 	}
-	if _, err := gs.insertBatch(ctx, []*entity.GameRecord{historyRow(t, "h1", "wx_a", "run-1", 1000, 1)}); err != nil {
-		t.Fatalf("insert after migration: %v", err)
+	ids, at := softDeletedRunIDs(t, db, "wx_a")
+	if strings.Join(ids, ",") != "run-001,run-002" || at[0] != 1000000 || at[1] != 2000000 {
+		t.Errorf("soft-deleted = %v %v, want run-001@1000000, run-002@2000000", ids, at)
 	}
-	if n, h := countRecords(t, db, "wx_a"), countHistoryRows(t, db, "wx_a"); n != 2 || h != 1 {
-		t.Errorf("rows = %d, history = %d, want 2/1", n, h)
+	var liveID string
+	if err := db.QueryRowContext(ctx, `SELECT record_id FROM player_game_record
+		WHERE user_id = 'wx_a' AND client_run_id = 'run-001' AND status = 0`).Scan(&liveID); err != nil || liveID != again.ID {
+		t.Errorf("live run-001 = %q (%v), want %s", liveID, err, again.ID)
+	}
+	// 软删除行的队列重放(record_id 冲突)不会把它恢复成在线行
+	if _, err := gs.insertBatch(ctx, []*entity.GameRecord{batch[1]}); err != nil {
+		t.Fatalf("replay soft-deleted: %v", err)
+	}
+	if n := countHistoryRows(t, db, "wx_a"); n != retention {
+		t.Errorf("live history after replay = %d, want %d", n, retention)
+	}
+	if _, at := softDeletedRunIDs(t, db, "wx_a"); len(at) != 2 || at[1] != 2000000 {
+		t.Errorf("replay changed the deletion time: %v", at)
+	}
+	if n := countRecords(t, db, "wx_a"); n != retention+2 {
+		t.Errorf("all rows = %d, want %d", n, retention+2)
 	}
 }
 
 func TestGameHistoryRebuildFromDB(t *testing.T) {
-	gs, _, _ := newTestGameRecordSyncer(t)
+	gs, _, db := newTestGameRecordSyncer(t)
 	ctx := context.Background()
 	// 每页 2 行:按 (user_id, client_run_id) 分页为 [a/run-1 a/run-2] [a/run-3 b/run-b] [],
 	// wx_a 跨页、页内按对局 ID 而非时间排序,回填时须整体按新→旧重排
@@ -260,6 +308,12 @@ func TestGameHistoryRebuildFromDB(t *testing.T) {
 	batch = append(batch, historyRow(t, "b1", "wx_b", "run-b", 500, 4))
 	if _, err := gs.insertBatch(ctx, batch); err != nil {
 		t.Fatalf("insertBatch: %v", err)
+	}
+	// 已被修剪软删除的行不回填
+	if _, err := db.ExecContext(ctx, `INSERT INTO player_game_record (record_id, user_id, data, created_at_ms, client_run_id, status, updated_at_ms)
+SELECT ?, user_id, data, 99999, client_run_id, 1, 99999 FROM player_game_record WHERE record_id = ?`,
+		fmt.Sprintf("%032s", "gone"), fmt.Sprintf("%032s", "a3")); err != nil {
+		t.Fatalf("seed soft-deleted row: %v", err)
 	}
 
 	users, err := gs.RebuildHistoryFromDB(ctx)

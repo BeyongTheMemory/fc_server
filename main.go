@@ -378,6 +378,53 @@ func newRouter(cfg *config.Config) *gin.Engine {
 		handleSuccess(c, resp)
 	})
 
+	// 管理员接口(README "管理员接口 SOP"):统一挂在 /admin 下并经过 RequireAdmin,
+	// 请求头 X-Admin-Date / X-Admin-Password 须与机器配置 ADMIN_DATE / ADMIN_PASSWORD 一致,
+	// 且当天(北京时间)就是 ADMIN_DATE;任一项未配置时 /admin/* 返回 404。
+	admin := r.Group("/admin", middleware.NoStore(), middleware.RequireAdmin(middleware.AdminOptions{
+		Date:     cfg.AdminDate,
+		Password: cfg.AdminPassword,
+	}, handleError))
+
+	// POST /admin/rank/reset:清空全部排行榜。删除 Redis 中天榜、地榜的总/月/周榜与玩家最好成绩,
+	// MySQL user_best_score 软删除(status 置为 1,updated_at_ms 记清榜时刻,行保留);玩家资料、对局、历史、成就不动。
+	// 清榜期间成绩上报最多等待 5 秒,仍未完成返回 503。
+	admin.POST("/rank/reset", func(c *gin.Context) {
+		util.Logger().Info("admin rank reset started",
+			zap.String("request_id", util.RequestID(c)), zap.String("client_ip", c.ClientIP()))
+		resp, err := processor.ResetRank(c.Request.Context())
+		if err != nil {
+			handleError(c, err)
+			return
+		}
+		util.Logger().Info("admin rank reset completed",
+			zap.String("request_id", util.RequestID(c)), zap.String("client_ip", c.ClientIP()),
+			zap.Int64("reset_at_ms", resp.ResetAtMs),
+			zap.Int64("redis_keys_deleted", resp.RedisKeysDeleted),
+			zap.Bool("mysql_enabled", resp.MySQLEnabled),
+			zap.Int64("mysql_soft_deleted", resp.MySQLSoftDeleted))
+		handleSuccess(c, resp)
+	})
+
+	// POST /admin/rank/rebuild:从 MySQL user_best_score 的当前成绩(status=0)重建 Redis 排行榜。
+	// 总榜全量恢复;周/月榜尽力恢复,只有个人最好成绩达成于本周/本月的玩家能回到当期周/月榜。
+	// 只升不降、不改昵称,可在线执行、可重复调用;不会恢复已被清榜软删除的成绩。
+	admin.POST("/rank/rebuild", func(c *gin.Context) {
+		util.Logger().Info("admin rank rebuild started",
+			zap.String("request_id", util.RequestID(c)), zap.String("client_ip", c.ClientIP()))
+		resp, err := processor.RebuildRank(c.Request.Context())
+		if err != nil {
+			handleError(c, err)
+			return
+		}
+		util.Logger().Info("admin rank rebuild completed",
+			zap.String("request_id", util.RequestID(c)), zap.String("client_ip", c.ClientIP()),
+			zap.Int64("players_restored", resp.PlayersRestored),
+			zap.Int64("weekly_restored", resp.WeeklyRestored),
+			zap.Int64("monthly_restored", resp.MonthlyRestored))
+		handleSuccess(c, resp)
+	})
+
 	return r
 }
 

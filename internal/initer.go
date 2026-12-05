@@ -17,6 +17,7 @@ import (
 	"fc_server/internal/infrastructure/tencentmap"
 	"fc_server/internal/infrastructure/wechat"
 	"fc_server/internal/processor"
+	"fc_server/internal/processor/middleware"
 	"fc_server/internal/util"
 
 	"go.uber.org/zap"
@@ -115,6 +116,12 @@ func Init(cfg *config.Config) *App {
 	if err != nil {
 		panic("Failed to init MySQL syncer: " + err.Error())
 	}
+	impl.InitResetter(ranksync.NewRankResetter(syncer, storage))
+	impl.InitRebuilder(syncer)
+	middleware.InitAdmin(repository_impl.NewRateLimiterRedis(redisClient))
+	if cfg.AdminDate == "" || cfg.AdminPassword == "" {
+		util.Logger().Info("admin api disabled: ADMIN_DATE or ADMIN_PASSWORD not set")
+	}
 	playerSyncer := ranksync.NewPlayerSyncer(syncer.DB(), playerStorage, cfg.RankSyncInterval)
 	gameRecordSyncer := ranksync.NewGameRecordSyncer(syncer.DB(), gameRecordQueue, gameHistoryStorage, cfg.RankSyncInterval)
 	achievementSyncer := ranksync.NewAchievementSyncer(syncer.DB(), achievementStorage, cfg.RankSyncInterval)
@@ -127,11 +134,12 @@ func Init(cfg *config.Config) *App {
 
 	// 恢复必须在开放 HTTP 之前完成(main 在 Init 返回后才监听端口)。
 	if cfg.RebuildRankFromDB {
-		count, err := syncer.RebuildFromDB(context.Background())
+		result, err := syncer.RebuildFromDB(context.Background())
 		if err != nil {
 			panic("Failed to rebuild rank from MySQL: " + err.Error())
 		}
-		util.Logger().Info("rank rebuilt from MySQL", zap.Int("players", count))
+		util.Logger().Info("rank rebuilt from MySQL", zap.Int64("players", result.Players),
+			zap.Int64("weekly", result.Weekly), zap.Int64("monthly", result.Monthly))
 	}
 	if cfg.RebuildPlayerFromDB {
 		count, err := playerSyncer.RebuildFromDB(context.Background())

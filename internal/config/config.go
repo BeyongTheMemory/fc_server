@@ -15,6 +15,11 @@ import (
 const (
 	minSessionTTL = 5 * time.Minute
 	maxSessionTTL = 30 * 24 * time.Hour
+
+	// AdminDateLayout ADMIN_DATE 的格式(年-月-日)。
+	AdminDateLayout = "2006-01-02"
+	// MinAdminPasswordLength ADMIN_PASSWORD 的最短长度。
+	MinAdminPasswordLength = 16
 )
 
 // Config 汇总全部运行配置,均来自环境变量,未设置时取默认值。
@@ -68,6 +73,10 @@ type Config struct {
 	LogConsole       bool   // 是否同时输出到 stderr
 	LogRetentionDays int    // 日志保留天数,0 表示不清理
 
+	// 管理员接口(/admin/*,README "管理员接口 SOP"):两项都配置且当天(北京时间)等于 AdminDate 时才可调用。
+	AdminDate     string // 允许调用的日期,YYYY-MM-DD;为空时管理员接口关闭
+	AdminPassword string // 管理员密码,至少 16 个字符;为空时管理员接口关闭
+
 	errs []error
 }
 
@@ -113,6 +122,8 @@ func Load() *Config {
 	c.LogDir = getStringAllowEmpty("LOG_DIR", "logs")
 	c.LogConsole = c.strictBool("LOG_CONSOLE", true)
 	c.LogRetentionDays = c.strictInt("LOG_RETENTION_DAYS", 30)
+	c.AdminDate = strings.TrimSpace(os.Getenv("ADMIN_DATE"))
+	c.AdminPassword = os.Getenv("ADMIN_PASSWORD")
 	return c
 }
 
@@ -183,6 +194,14 @@ func (c *Config) Validate() error {
 	}
 	if c.GameRecordQueueMax <= 0 {
 		errs = append(errs, errors.New("GAME_RECORD_QUEUE_MAX must be positive"))
+	}
+	if c.AdminDate != "" {
+		if _, err := time.Parse(AdminDateLayout, c.AdminDate); err != nil {
+			errs = append(errs, errors.New("ADMIN_DATE must be a date like 2026-12-05 (YYYY-MM-DD)"))
+		}
+	}
+	if c.AdminPassword != "" && len(c.AdminPassword) < MinAdminPasswordLength {
+		errs = append(errs, fmt.Errorf("ADMIN_PASSWORD must be at least %d characters", MinAdminPasswordLength))
 	}
 	for _, p := range c.TrustedProxies {
 		if net.ParseIP(p) == nil {

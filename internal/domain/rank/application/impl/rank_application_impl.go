@@ -2,6 +2,8 @@ package impl
 
 import (
 	"context"
+	"errors"
+	"time"
 
 	"fc_server/internal/domain/rank/application"
 	"fc_server/internal/domain/rank/entity"
@@ -23,6 +25,18 @@ func Init(rankStorage repository.RankStorage, rankLimit, regionMinPlayers int) {
 	}
 }
 
+// InitResetter 注入清榜实现(Redis + MySQL);未注入时 ResetAll 返回错误。
+func InitResetter(resetter repository.RankResetter) {
+	GetRankApplicationImpl()
+	rankApplicationImpl.resetter = resetter
+}
+
+// InitRebuilder 注入从 MySQL 重建排行榜的实现;未注入时 RebuildFromDB 返回错误。
+func InitRebuilder(rebuilder repository.RankRebuilder) {
+	GetRankApplicationImpl()
+	rankApplicationImpl.rebuilder = rebuilder
+}
+
 func GetRankApplicationImpl() application.RankApplication {
 	if rankApplicationImpl == nil {
 		panic("rankApplicationImpl is not initialized")
@@ -34,6 +48,28 @@ type RankApplicationImpl struct {
 	rankStorage      repository.RankStorage
 	rankLimit        int
 	regionMinPlayers int
+	resetter         repository.RankResetter
+	rebuilder        repository.RankRebuilder
+}
+
+// rebuildTimeout 管理员重建的总时限;玩家多时重建要逐个写 Redis,给足时间。
+const rebuildTimeout = 10 * time.Minute
+
+func (r *RankApplicationImpl) RebuildFromDB(ctx context.Context) (*entity.RebuildResult, error) {
+	if r.rebuilder == nil {
+		return nil, errors.New("rank rebuilder is not initialized")
+	}
+	// 调用方断开连接也要完整执行完;只升不降,中途停下也可以再调一次。
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rebuildTimeout)
+	defer cancel()
+	return r.rebuilder.RebuildFromDB(ctx)
+}
+
+func (r *RankApplicationImpl) ResetAll(ctx context.Context) (*entity.ResetResult, error) {
+	if r.resetter == nil {
+		return nil, errors.New("rank resetter is not initialized")
+	}
+	return r.resetter.ResetAll(ctx)
 }
 
 func (r *RankApplicationImpl) UploadScore(ctx context.Context, location *vo.Location, user *vo.UserInfo, score vo.Score, clientIP string) (bool, vo.Score, error) {

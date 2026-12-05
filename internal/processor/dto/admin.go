@@ -1,0 +1,31 @@
+package dto
+
+import "fc_server/internal/domain/rank/entity"
+
+// ResetRankResponse POST /admin/rank/reset 的结果。
+type ResetRankResponse struct {
+	ResetAtMs        int64 `json:"reset_at_ms"`        // 清榜时刻(Unix 毫秒),也是被软删除行的 updated_at_ms
+	RedisKeysDeleted int64 `json:"redis_keys_deleted"` // 删除的 Redis 排行榜 key 数
+	MySQLEnabled     bool  `json:"mysql_enabled"`      // false 表示未配置 MySQL,只清了 Redis
+	MySQLSoftDeleted int64 `json:"mysql_soft_deleted"` // user_best_score 被软删除的行数
+}
+
+func NewResetRankResponse(r *entity.ResetResult) *ResetRankResponse {
+	return &ResetRankResponse{
+		ResetAtMs:        r.ResetAtMs,
+		RedisKeysDeleted: r.RedisKeysDeleted,
+		MySQLEnabled:     r.MySQLEnabled,
+		MySQLSoftDeleted: r.MySQLSoftDeleted,
+	}
+}
+
+// RebuildRankResponse POST /admin/rank/rebuild 的结果。
+type RebuildRankResponse struct {
+	PlayersRestored int64 `json:"players_restored"` // 恢复进总榜(含天榜、地榜)的玩家数
+	WeeklyRestored  int64 `json:"weekly_restored"`  // 其中恢复进本周周榜的玩家数(个人最好成绩达成于本周)
+	MonthlyRestored int64 `json:"monthly_restored"` // 其中恢复进本月月榜的玩家数(个人最好成绩达成于本月)
+}
+
+func NewRebuildRankResponse(r *entity.RebuildResult) *RebuildRankResponse {
+	return &RebuildRankResponse{PlayersRestored: r.Players, WeeklyRestored: r.Weekly, MonthlyRestored: r.Monthly}
+}

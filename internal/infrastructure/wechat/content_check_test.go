@@ -28,6 +28,7 @@ type fakeWechatAPI struct {
 	tokenCalls  atomic.Int32
 	checkCalls  atomic.Int32
 	tokenBody   func(n int32) string
+	tokenStatus func(n int32) int // 非 nil 且返回非 0 时作为 stable_token 的 HTTP 状态码
 	checkBody   string
 	checkStatus int
 	checkDelay  time.Duration
@@ -57,6 +58,13 @@ func (f *fakeWechatAPI) handler(w http.ResponseWriter, r *http.Request) {
 		}
 		if f.tokenDelay > 0 {
 			time.Sleep(f.tokenDelay)
+		}
+		if f.tokenStatus != nil {
+			if status := f.tokenStatus(n); status != 0 {
+				w.WriteHeader(status)
+				_, _ = io.WriteString(w, "<html>502 Bad Gateway</html>")
+				return
+			}
 		}
 		_, _ = io.WriteString(w, f.tokenBody(n))
 	case gameMsgSecCheckPath:
@@ -225,8 +233,105 @@ func TestContentCheckTokenFailures(t *testing.T) {
 			if api.checkCalls.Load() != 0 {
 				t.Error("check must not be called when the token fetch fails")
 			}
+			if n := api.tokenCalls.Load(); n != 1 {
+				t.Errorf("token calls = %d, want 1 (permanent failures are not retried)", n)
+			}
 			assertNoLeak(t, err)
 		})
+	}
+}
+
+// 线上曾出现 stable_token 偶发 HTTP 502:临时故障应在一次请求内重试成功,而不是直接返回 502。
+func TestContentCheckTokenRetriesTransientFailures(t *testing.T) {
+	tests := []struct {
+		name   string
+		status func(n int32) int
+		body   func(n int32) string
+	}{
+		{"http 502 once", func(n int32) int {
+			if n == 1 {
+				return http.StatusBadGateway
+			}
+			return 0
+		}, nil},
+		{"http 503 twice", func(n int32) int {
+			if n <= 2 {
+				return http.StatusServiceUnavailable
+			}
+			return 0
+		}, nil},
+		{"system busy once", nil, func(n int32) string {
+			if n == 1 {
+				return `{"errcode":-1,"errmsg":"system error"}`
+			}
+			return `{"access_token":"` + testToken + `","expires_in":7200}`
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			api := newFakeWechatAPI(t)
+			api.tokenStatus = tt.status
+			if tt.body != nil {
+				api.tokenBody = tt.body
+			}
+			if err := newTestChecker(t, api).CheckNickname(context.Background(), testOpenID, "好名字"); err != nil {
+				t.Fatalf("err = %v, want success after retry", err)
+			}
+			if api.checkCalls.Load() != 1 {
+				t.Errorf("check calls = %d, want 1", api.checkCalls.Load())
+			}
+		})
+	}
+}
+
+func TestContentCheckTokenGivesUpAfterMaxAttempts(t *testing.T) {
+	api := newFakeWechatAPI(t)
+	api.tokenStatus = func(int32) int { return http.StatusBadGateway }
+	err := newTestChecker(t, api).CheckNickname(context.Background(), testOpenID, testNickname)
+	if !errors.Is(err, provider.ErrUpstream) || !strings.Contains(err.Error(), "http status 502") {
+		t.Fatalf("err = %v, want ErrUpstream with http status 502", err)
+	}
+	if n := api.tokenCalls.Load(); n != tokenFetchAttempts {
+		t.Errorf("token calls = %d, want %d", n, tokenFetchAttempts)
+	}
+	if api.checkCalls.Load() != 0 {
+		t.Error("check must not be called without a token")
+	}
+	assertNoLeak(t, err)
+}
+
+// 提前刷新失败时,在微信给出的真正过期时刻之前沿用旧凭据;过期后不再沿用。
+func TestContentCheckKeepsUnexpiredTokenWhenRefreshFails(t *testing.T) {
+	api := newFakeWechatAPI(t)
+	c := newTestChecker(t, api)
+	clock := time.Unix(1_800_000_000, 0)
+	var clockMu sync.Mutex
+	c.tokens.now = func() time.Time { clockMu.Lock(); defer clockMu.Unlock(); return clock }
+	advance := func(d time.Duration) { clockMu.Lock(); clock = clock.Add(d); clockMu.Unlock() }
+	ctx := context.Background()
+
+	if err := c.CheckNickname(ctx, testOpenID, "好名字"); err != nil {
+		t.Fatal(err)
+	}
+	api.tokenStatus = func(int32) int { return http.StatusBadGateway }
+
+	advance(7200*time.Second - 30*time.Second) // 进入刷新余量,旧凭据仍有效
+	if err := c.CheckNickname(ctx, testOpenID, "好名字"); err != nil {
+		t.Fatalf("err = %v, want the unexpired token to be reused", err)
+	}
+	api.mu.Lock()
+	lastToken := api.lastToken
+	api.mu.Unlock()
+	if lastToken != testToken {
+		t.Errorf("check used token %q, want the cached one", lastToken)
+	}
+	if n := api.tokenCalls.Load(); n != 1+tokenFetchAttempts {
+		t.Errorf("token calls = %d, want a refresh attempt", n)
+	}
+
+	advance(time.Minute) // 已真正过期
+	if err := c.CheckNickname(ctx, testOpenID, "好名字"); !errors.Is(err, provider.ErrUpstream) {
+		t.Fatalf("err = %v, want ErrUpstream once the token has expired", err)
 	}
 }
 

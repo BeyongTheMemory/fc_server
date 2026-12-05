@@ -3,6 +3,7 @@ package sync
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -10,6 +11,7 @@ import (
 
 	"fc_server/internal/config"
 	"fc_server/internal/domain/rank/entity/vo"
+	"fc_server/internal/domain/rank/repository"
 	"fc_server/internal/infrastructure/repository_impl"
 	"fc_server/internal/util"
 
@@ -60,7 +62,7 @@ func newTestSyncer(t *testing.T) (*Syncer, *repository_impl.RankRedisStorage, *s
 func execUpsert(t *testing.T, db *sql.DB, id, name string, s vo.Score, at int64) {
 	t.Helper()
 	if _, err := db.ExecContext(context.Background(), upsertSQL, id, name, s.Stage, s.StageCultivation.String(), s.TotalCultivation.String(),
-		repository_impl.ScoreKey(s), at, "203.0.113.9", "浙江省", "杭州市", s.Seed); err != nil {
+		repository_impl.ScoreKey(s), at, "203.0.113.9", "浙江省", "杭州市", s.Seed, at*1000); err != nil {
 		t.Fatalf("upsert: %v", err)
 	}
 }
@@ -71,7 +73,7 @@ func readBest(t *testing.T, db *sql.DB, id string) (vo.Score, string, int64) {
 	var name, last, total string
 	var at int64
 	if err := db.QueryRowContext(context.Background(),
-		"SELECT stage, stage_cultivation, total_cultivation, user_name, achieved_at FROM user_best_score WHERE user_id = ?", id).
+		"SELECT stage, stage_cultivation, total_cultivation, user_name, achieved_at FROM user_best_score WHERE user_id = ? AND status = 0", id).
 		Scan(&s.Stage, &last, &total, &name, &at); err != nil {
 		t.Fatalf("scan: %v", err)
 	}
@@ -141,10 +143,15 @@ func TestRebuildFromDB(t *testing.T) {
 	ctx := context.Background()
 	s := vo.Score{Stage: 7, StageCultivation: "70", TotalCultivation: vo.Cultivation("7" + strings.Repeat("0", 30))}
 	execUpsert(t, db, "u_r", "恢复者", s, 1700000000)
+	// 个人最好成绩刚刚达成:同时恢复进本周周榜与本月月榜
+	execUpsert(t, db, "u_now", "本周", vo.Score{Stage: 3, StageCultivation: "3", TotalCultivation: "3"}, time.Now().Unix())
 
-	count, err := syncer.RebuildFromDB(ctx)
-	if err != nil || count != 1 {
-		t.Fatalf("RebuildFromDB = %d, %v; want 1, nil", count, err)
+	result, err := syncer.RebuildFromDB(ctx)
+	if err != nil || result.Players != 2 || result.Weekly != 1 || result.Monthly != 1 {
+		t.Fatalf("RebuildFromDB = %+v, %v; want 2 players, 1 weekly, 1 monthly", result, err)
+	}
+	if keys := storage.Client().Keys(ctx, "lb:w:*global").Val(); len(keys) != 1 {
+		t.Errorf("week global boards = %v, want the current week only", keys)
 	}
 	ub, ok, err := storage.GetUserBest(ctx, "u_r")
 	if err != nil || !ok || ub.Score != s || ub.AchievedAt != 1700000000 || ub.Province != "浙江省" {
@@ -169,9 +176,9 @@ func TestRebuildFromDBPaginatesByUserID(t *testing.T) {
 	for i, id := range ids {
 		execUpsert(t, db, id, id, vo.Score{Stage: int64(i + 1), StageCultivation: "1", TotalCultivation: "1"}, int64(1700000000+i))
 	}
-	count, err := syncer.RebuildFromDB(ctx)
-	if err != nil || count != len(ids) {
-		t.Fatalf("RebuildFromDB = %d, %v; want %d, nil", count, err, len(ids))
+	result, err := syncer.RebuildFromDB(ctx)
+	if err != nil || result.Players != int64(len(ids)) {
+		t.Fatalf("RebuildFromDB = %+v, %v; want %d players", result, err, len(ids))
 	}
 	for i, id := range ids {
 		ub, ok, err := storage.GetUserBest(ctx, id)
@@ -192,8 +199,8 @@ func TestDisabledSyncerIsSafe(t *testing.T) {
 	}
 	syncer.Start() // 只打日志,不 panic
 	syncer.Stop()  // 未启动时安全返回
-	if _, err := syncer.RebuildFromDB(context.Background()); err == nil {
-		t.Error("RebuildFromDB without DSN should error")
+	if _, err := syncer.RebuildFromDB(context.Background()); !errors.Is(err, repository.ErrMySQLNotConfigured) {
+		t.Errorf("RebuildFromDB without DSN err = %v, want ErrMySQLNotConfigured", err)
 	}
 }
 

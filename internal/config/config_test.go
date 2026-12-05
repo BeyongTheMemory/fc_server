@@ -172,6 +172,8 @@ func TestValidateRejectsMissingOrInvalidAuthConfig(t *testing.T) {
 		{"zero run limit", map[string]string{"RUN_START_LIMIT": "0"}, "RUN_START_LIMIT"},
 		{"negative min seconds", map[string]string{"MIN_SECONDS_PER_STAGE": "-1"}, "MIN_SECONDS_PER_STAGE"},
 		{"bad log console", map[string]string{"LOG_CONSOLE": "sometimes"}, "LOG_CONSOLE"},
+		{"bad admin date", map[string]string{"ADMIN_DATE": "2026/12/05"}, "ADMIN_DATE"},
+		{"short admin password", map[string]string{"ADMIN_PASSWORD": "too-short"}, "ADMIN_PASSWORD"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -276,5 +278,22 @@ func TestLocationAndDigitsConfig(t *testing.T) {
 	t.Setenv("MAX_CULTIVATION_DIGITS", "4097")
 	if err := Load().Validate(); err == nil {
 		t.Error("MAX_CULTIVATION_DIGITS above 4096 accepted")
+	}
+}
+
+func TestAdminConfig(t *testing.T) {
+	setWechatEnv(t)
+	cfg := Load()
+	if cfg.AdminDate != "" || cfg.AdminPassword != "" {
+		t.Errorf("admin config should default to empty (disabled): %q", cfg.AdminDate)
+	}
+	t.Setenv("ADMIN_DATE", " 2026-12-05 ")
+	t.Setenv("ADMIN_PASSWORD", "0123456789abcdef")
+	cfg = Load()
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate() = %v", err)
+	}
+	if cfg.AdminDate != "2026-12-05" || cfg.AdminPassword != "0123456789abcdef" {
+		t.Errorf("admin config = %q / (len %d)", cfg.AdminDate, len(cfg.AdminPassword))
 	}
 }

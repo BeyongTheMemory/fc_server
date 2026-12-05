@@ -21,7 +21,10 @@ import (
 //     刷新纪录时把旧成员从旧地区榜移除、
 //     写入新成员、更新元数据并标脏;未刷新时仅在昵称变化时刷新昵称(并标脏,使 MySQL 侧跟进);
 //   - 周榜/月榜:与总榜是否刷新无关,窗口内只升不降;期号变化视为无记录(窗口滚动重置);
-//     窗口 key 每次写入 EXPIRE,旧窗口自动过期。
+//     窗口 key 每次写入 EXPIRE,旧窗口自动过期;
+//   - 管理员清榜期间(KEYS[5] 清榜锁存在)不写任何数据,返回 resettingReply;
+//     ARGV[18] 非空时(重建)还要求清榜代数 KEYS[6] 仍等于它,否则同样返回 resettingReply;
+//   - 重建(ARGV[9] markDirty 为 '0')只在成绩更好时写入,不改昵称:Redis 里的昵称可能比 MySQL 新。
 //
 // 修为是任意长度的十进制字符串,脚本不把它们转成数字;比较按字节进行,不依赖 Lua 的
 // 字符串比较(它受服务器 locale 影响)。
@@ -29,6 +32,12 @@ import (
 // 脚本内动态构造 key,要求 Redis 为单实例(非 cluster)部署。
 const luaUploadBest = `
 local userKey, dirtyKey, wUserKey, mUserKey = KEYS[1], KEYS[2], KEYS[3], KEYS[4]
+if redis.call('EXISTS', KEYS[5]) == 1 then
+  return redis.error_reply('` + resettingReply + `')
+end
+if ARGV[18] ~= '' and (redis.call('GET', KEYS[6]) or '0') ~= ARGV[18] then
+  return redis.error_reply('` + resettingReply + `')
+end
 local uid, name = ARGV[1], ARGV[2]
 local ts = ARGV[6]
 local prov, city = ARGV[7], ARGV[8]
@@ -90,7 +99,7 @@ end
 local function updateWindow(uKey, base, win, ttl)
   local curWin = redis.call('HGET', uKey, 'win')
   if curWin == win and not better(uKey) then
-    if redis.call('HGET', uKey, 'name') ~= name then
+    if markDirty == '1' and redis.call('HGET', uKey, 'name') ~= name then
       redis.call('HSET', uKey, 'name', name)
     end
     return
@@ -110,11 +119,9 @@ if better(userKey) then
     redis.call('SADD', dirtyKey, uid)
   end
   updated = 1
-elseif redis.call('HGET', userKey, 'name') ~= name then
+elseif markDirty == '1' and redis.call('HGET', userKey, 'name') ~= name then
   redis.call('HSET', userKey, 'name', name)
-  if markDirty == '1' then
-    redis.call('SADD', dirtyKey, uid)
-  end
+  redis.call('SADD', dirtyKey, uid)
 end
 
 if wWin ~= '' then
@@ -169,13 +176,30 @@ func (r *RankRedisStorage) Client() *redis.Client {
 	return r.client
 }
 
+// resetWait 清榜期间成绩上报最多等待的时长;清榜一般在几秒内完成,超时返回 ErrRankResetting。
+var resetWait = 5 * time.Second
+
+const resetPollInterval = 200 * time.Millisecond
+
 func (r *RankRedisStorage) UploadBest(ctx context.Context, location *vo.Location, user *vo.UserInfo, score vo.Score, clientIP string) (bool, vo.Score, error) {
-	now := time.Now()
-	return r.uploadBest(ctx, location, user, score, clientIP, now.Unix(), weekWindowId(now), monthWindowId(now), true)
+	deadline := time.Now().Add(resetWait)
+	for {
+		now := time.Now()
+		updated, best, err := r.uploadBest(ctx, location, user, score, clientIP, now.Unix(), weekWindowId(now), monthWindowId(now), true, "")
+		if !errors.Is(err, repository.ErrRankResetting) || now.Add(resetPollInterval).After(deadline) {
+			return updated, best, err
+		}
+		select {
+		case <-ctx.Done():
+			return false, vo.Score{}, err
+		case <-time.After(resetPollInterval):
+		}
+	}
 }
 
 // uploadBest 空窗口期号表示跳过对应窗口榜(重建场景仅恢复总榜,R12)。
-func (r *RankRedisStorage) uploadBest(ctx context.Context, location *vo.Location, user *vo.UserInfo, score vo.Score, clientIP string, achievedAt int64, wWin, mWin string, markDirty bool) (bool, vo.Score, error) {
+// expectedGen 非空时(重建)要求清榜代数仍是它,见 luaUploadBest。
+func (r *RankRedisStorage) uploadBest(ctx context.Context, location *vo.Location, user *vo.UserInfo, score vo.Score, clientIP string, achievedAt int64, wWin, mWin string, markDirty bool, expectedGen string) (bool, vo.Score, error) {
 	loc := location
 	if loc == nil {
 		loc = &vo.Location{}
@@ -185,7 +209,7 @@ func (r *RankRedisStorage) uploadBest(ctx context.Context, location *vo.Location
 		dirtyFlag = "1"
 	}
 	res, err := uploadBestScript.Run(ctx, r.client,
-		[]string{userKey(user.UserId), keyDirtySet, wUserKey(user.UserId), mUserKey(user.UserId)},
+		[]string{userKey(user.UserId), keyDirtySet, wUserKey(user.UserId), mUserKey(user.UserId), keyResetLock, keyResetGen},
 		user.UserId, user.UserName,
 		strconv.FormatInt(score.Stage, 10),
 		score.StageCultivation.String(),
@@ -194,9 +218,12 @@ func (r *RankRedisStorage) uploadBest(ctx context.Context, location *vo.Location
 		wWin, mWin, weekTTLSeconds, monthTTLSeconds,
 		encodeMember(score, achievedAt, user.UserId),
 		scoreKey(score),
-		clientIP, score.Seed,
+		clientIP, score.Seed, expectedGen,
 	).Slice()
 	if err != nil {
+		if isResettingReply(err) {
+			return false, vo.Score{}, repository.ErrRankResetting
+		}
 		return false, vo.Score{}, fmt.Errorf("upload best score: %w", err)
 	}
 	if len(res) != 5 {
@@ -495,11 +522,23 @@ func (r *RankRedisStorage) MarkDirty(ctx context.Context, ids []string) error {
 	return nil
 }
 
-// GetUserBest 读取玩家总榜最好成绩元数据;不存在时 ok=false。
+// luaGetUserBest 清榜期间(清榜锁存在)不返回任何成绩,使 MySQL 同步读不到即将被清掉的旧数据。
+var getUserBestScript = redis.NewScript(`
+if redis.call('EXISTS', KEYS[2]) == 1 then
+  return {}
+end
+return redis.call('HGETALL', KEYS[1])
+`)
+
+// GetUserBest 读取玩家总榜最好成绩元数据;不存在或正在清榜时 ok=false。
 func (r *RankRedisStorage) GetUserBest(ctx context.Context, userId string) (*UserBest, bool, error) {
-	m, err := r.client.HGetAll(ctx, userKey(userId)).Result()
+	pairs, err := getUserBestScript.Run(ctx, r.client, []string{userKey(userId), keyResetLock}).StringSlice()
 	if err != nil {
 		return nil, false, fmt.Errorf("get user best %s: %w", userId, err)
+	}
+	m := make(map[string]string, len(pairs)/2)
+	for i := 0; i+1 < len(pairs); i += 2 {
+		m[pairs[i]] = pairs[i+1]
 	}
 	if len(m) == 0 || m["stage"] == "" {
 		return nil, false, nil
@@ -520,11 +559,27 @@ func (r *RankRedisStorage) GetUserBest(ctx context.Context, userId string) (*Use
 	}, true, nil
 }
 
-// RestoreBest 用于从 MySQL 重建:保留原达成时间、不标脏、不生成窗口榜
-// (周/月榜不持久化,R12),幂等只升不降。
-func (r *RankRedisStorage) RestoreBest(ctx context.Context, ub *UserBest) error {
+// RestoreBest 用于从 MySQL 重建:保留原达成时间、不标脏、不改昵称,幂等只升不降。
+//
+// 周/月榜不持久化(R12),这里尽力恢复:MySQL 只有每人的历史最好成绩,达成时间(achieved_at)落在
+// now 所在的周/月时,这条成绩就是该玩家本周/本月的最好成绩,同时写入当期周/月榜(返回 week/month 为 true)。
+// 本周/本月打过但没刷新个人纪录的玩家,MySQL 里没有这期的成绩,恢复不了。
+//
+// expectedGen 是开始重建时读到的清榜代数:正在清榜或期间清过榜时返回 repository.ErrRankResetting,
+// 不写入,防止清榜前从 MySQL 读出的成绩在清榜后写回。
+func (r *RankRedisStorage) RestoreBest(ctx context.Context, ub *UserBest, expectedGen int64, now time.Time) (week, month bool, err error) {
 	loc := &vo.Location{Province: ub.Province, City: ub.City}
 	user := &vo.UserInfo{UserId: ub.UserId, UserName: ub.UserName}
-	_, _, err := r.uploadBest(ctx, loc, user, ub.Score, ub.ClientIP, ub.AchievedAt, "", "", false)
-	return err
+	at := time.Unix(ub.AchievedAt, 0)
+	wWin, mWin := "", ""
+	if id := weekWindowId(now); weekWindowId(at) == id {
+		wWin, week = id, true
+	}
+	if id := monthWindowId(now); monthWindowId(at) == id {
+		mWin, month = id, true
+	}
+	if _, _, err := r.uploadBest(ctx, loc, user, ub.Score, ub.ClientIP, ub.AchievedAt, wWin, mWin, false, strconv.FormatInt(expectedGen, 10)); err != nil {
+		return false, false, err
+	}
+	return week, month, nil
 }

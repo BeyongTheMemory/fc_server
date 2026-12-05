@@ -6,12 +6,15 @@ package sync
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"regexp"
 	"time"
 
 	"fc_server/internal/config"
+	"fc_server/internal/domain/rank/entity"
 	"fc_server/internal/domain/rank/entity/vo"
+	"fc_server/internal/domain/rank/repository"
 	"fc_server/internal/infrastructure/repository_impl"
 	"fc_server/internal/util"
 
@@ -23,8 +26,15 @@ import (
 // score_key 是三项成绩的有序编码(与 Redis 成员前缀相同,见 repository_impl.ScoreKey),
 // 按字节比较即按成绩比较,最长 10+2*(4+4096)=8210 字节。MySQL 只做备份与恢复,不在线排序,
 // 因此不为 score_key 建索引(也超出 InnoDB 3072 字节的索引上限)。
+//
+// 软删除:status=0 是当前榜单成绩,status=1 是已删除;管理员清榜(RankResetter)把当前行置为
+// status=1,updated_at_ms 记清榜时刻,行留在表里。主键是自增 id,历次被清掉的成绩各占一行;
+// 生成列 active_user_id 只在 status=0 时等于 user_id(否则为 NULL),它的唯一键保证每人只有一行
+// 当前成绩,已删除的行不参与唯一约束。同步只写 status=0 的行,重建也只读这些行。
+// updated_at_ms:最近一次写入成绩或变更状态的时刻(Unix 毫秒)。
 const createTableDDL = `
 CREATE TABLE IF NOT EXISTS user_best_score (
+  id                BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   user_id           VARCHAR(64)  NOT NULL,
   user_name         VARCHAR(64)  NOT NULL DEFAULT '',
   stage             BIGINT       NOT NULL,
@@ -38,17 +48,24 @@ CREATE TABLE IF NOT EXISTS user_best_score (
   city              VARCHAR(64)  NOT NULL DEFAULT '',
   updated_at        TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP
                                  ON UPDATE CURRENT_TIMESTAMP,
-  PRIMARY KEY (user_id)
+  status            TINYINT      NOT NULL DEFAULT 0 COMMENT '0 正常 1 已删除(清榜软删除)',
+  updated_at_ms     BIGINT       NOT NULL DEFAULT 0 COMMENT '最近一次写入或状态变更时刻(Unix 毫秒)',
+  active_user_id    VARCHAR(64)  AS (IF(status = 0, user_id, NULL)) STORED COMMENT '仅正常行非空,用于每人一行当前成绩的唯一约束',
+  PRIMARY KEY (id),
+  UNIQUE KEY uk_active_user (active_user_id),
+  KEY idx_status_user (status, user_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
 
 // upsertSQL 只接受更好的成绩,乱序批次不会回退成绩与其元数据(data-model.md)。
-// score_key 必须最后赋值:前面各列的 IF 比较的仍是旧 score_key。
+// 新行的 status 取默认值 0,只会在 uk_active_user 上与该玩家的当前行冲突,已删除的行不受影响。
+// updated_at_ms 与昵称同条件(成绩不差于当前)才更新;score_key 必须最后赋值:前面各列的 IF 比较的仍是旧 score_key。
 const upsertSQL = `
 INSERT INTO user_best_score
   (user_id, user_name, stage, stage_cultivation, total_cultivation, score_key,
-   achieved_at, client_ip, province, city, seed)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+   achieved_at, client_ip, province, city, seed, updated_at_ms)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON DUPLICATE KEY UPDATE
+  updated_at_ms     = IF(VALUES(score_key) >= score_key, VALUES(updated_at_ms), updated_at_ms),
   user_name         = IF(VALUES(score_key) >= score_key, VALUES(user_name), user_name),
   stage             = IF(VALUES(score_key) >  score_key, VALUES(stage), stage),
   stage_cultivation = IF(VALUES(score_key) >  score_key, VALUES(stage_cultivation), stage_cultivation),
@@ -185,14 +202,22 @@ func (s *Syncer) ensureSchema(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, createTableDDL); err != nil {
 		return fmt.Errorf("ensure schema: %w", err)
 	}
-	var hasSeed int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.COLUMNS
-WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'user_best_score' AND COLUMN_NAME = 'seed'`).Scan(&hasSeed); err != nil {
-		return fmt.Errorf("check rank seed column: %w", err)
+	// 已有表不自动 ALTER(schema_check.go):缺列或索引定义不符时报错,等手工迁移。
+	for _, col := range []string{"seed", "updated_at_ms"} {
+		if err := requireColumn(ctx, s.db, "user_best_score", col); err != nil {
+			return err
+		}
 	}
-	if hasSeed == 0 {
-		if _, err := s.db.ExecContext(ctx, `ALTER TABLE user_best_score ADD COLUMN seed VARCHAR(8) CHARACTER SET ascii NOT NULL DEFAULT ''`); err != nil {
-			return fmt.Errorf("add rank seed column: %w", err)
+	for _, idx := range []struct {
+		name string
+		cols []string
+	}{
+		{"PRIMARY", []string{"id"}},
+		{"uk_active_user", []string{"active_user_id"}},
+		{"idx_status_user", []string{"status", "user_id"}},
+	} {
+		if err := requireIndex(ctx, s.db, "user_best_score", idx.name, idx.cols...); err != nil {
+			return err
 		}
 	}
 	s.schemaReady = true
@@ -207,6 +232,12 @@ func (s *Syncer) syncRound(ctx context.Context) {
 	}
 	total := 0
 	for {
+		// 代数必须在取脏集之前读:清榜开始后的提交会因代数变化而放弃(见 upsertBatch)。
+		gen, err := s.storage.ResetGeneration(ctx)
+		if err != nil {
+			util.Logger().Error("rank sync: read reset generation failed", zap.Error(err))
+			return
+		}
 		ids, err := s.storage.PopDirty(ctx, popBatchSize)
 		if err != nil {
 			util.Logger().Error("rank sync: pop dirty failed", zap.Error(err))
@@ -215,9 +246,14 @@ func (s *Syncer) syncRound(ctx context.Context) {
 		if len(ids) == 0 {
 			break
 		}
-		if err := s.upsertBatch(ctx, ids); err != nil {
-			util.Logger().Error("rank sync: upsert failed, batch re-queued",
-				zap.Error(err), zap.Int("batch", len(ids)))
+		if err := s.upsertBatch(ctx, ids, gen); err != nil {
+			if errors.Is(err, errResetDuringSync) {
+				util.Logger().Info("rank sync: leaderboard reset during batch, batch re-queued", zap.Int("batch", len(ids)))
+			} else {
+				util.Logger().Error("rank sync: upsert failed, batch re-queued",
+					zap.Error(err), zap.Int("batch", len(ids)))
+			}
+			// 回补是安全的:清榜后这些玩家的 Redis 成绩已不存在,下轮会被跳过;清榜后新上报的则正常同步。
 			if markErr := s.storage.MarkDirty(ctx, ids); markErr != nil {
 				util.Logger().Error("rank sync: re-queue failed", zap.Error(markErr))
 			}
@@ -230,7 +266,14 @@ func (s *Syncer) syncRound(ctx context.Context) {
 	}
 }
 
-func (s *Syncer) upsertBatch(ctx context.Context, ids []string) error {
+// errResetDuringSync 批次读取期间发生了清榜,放弃提交。
+var errResetDuringSync = errors.New("leaderboard reset during sync batch")
+
+// upsertBatch gen 为取这批脏集之前的清榜代数。提交前代数不变才提交:
+//   - 代数已变:清榜已开始,这批可能是旧成绩,回滚;
+//   - 代数未变:所有写入都发生在清榜开始之前,事务持有这些行的锁,
+//     清榜的软删除 UPDATE 会等它提交后再把这些行一并标记为已删除(见 softDeleteBestScores)。
+func (s *Syncer) upsertBatch(ctx context.Context, ids []string, gen int64) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -252,23 +295,43 @@ func (s *Syncer) upsertBatch(ctx context.Context, ids []string) error {
 		if _, err := stmt.ExecContext(ctx,
 			ub.UserId, ub.UserName, ub.Score.Stage, ub.Score.StageCultivation.String(), ub.Score.TotalCultivation.String(),
 			repository_impl.ScoreKey(ub.Score), ub.AchievedAt, ub.ClientIP,
-			ub.Province, ub.City, ub.Score.Seed); err != nil {
+			ub.Province, ub.City, ub.Score.Seed, time.Now().UnixMilli()); err != nil {
 			return err
 		}
+	}
+	cur, err := s.storage.ResetGeneration(ctx)
+	if err != nil {
+		return err
+	}
+	if cur != gen {
+		return errResetDuringSync
 	}
 	return tx.Commit()
 }
 
-// RebuildFromDB 全量读 MySQL 重放进 Redis;重放走只升不降 Lua,幂等且不标脏。
-func (s *Syncer) RebuildFromDB(ctx context.Context) (int, error) {
+// RebuildFromDB 全量读 MySQL 当前最好成绩(status=0)重放进 Redis(repository.RankRebuilder);
+// 重放走只升不降 Lua,幂等、不标脏、不改昵称。总榜全量恢复;周/月榜尽力恢复,
+// 只有个人最好成绩达成于本周/本月的玩家能进当期周/月榜(见 RankRedisStorage.RestoreBest)。
+// 启动时(REBUILD_RANK_FROM_DB)与管理员接口 POST /admin/rank/rebuild 共用。
+//
+// 开始时记下清榜代数,每次写入都核对:重建期间发生清榜就中止(ErrRankResetting),
+// 不会把清榜前读出的成绩写回。
+var _ repository.RankRebuilder = (*Syncer)(nil)
+
+func (s *Syncer) RebuildFromDB(ctx context.Context) (*entity.RebuildResult, error) {
+	result := &entity.RebuildResult{}
 	if !s.Enabled() {
-		return 0, fmt.Errorf("rebuild requested but MYSQL_DSN is not set")
+		return result, fmt.Errorf("rebuild rank: %w (MYSQL_DSN is not set)", repository.ErrMySQLNotConfigured)
 	}
 	if err := s.ensureSchema(ctx); err != nil {
-		return 0, err
+		return result, err
 	}
-	count := 0
-	err := scanByCursor(ctx, s.db, selectBestFirstPageSQL, selectBestNextPageSQL, func(rows *sql.Rows) ([]any, error) {
+	gen, err := s.storage.ResetGeneration(ctx)
+	if err != nil {
+		return result, err
+	}
+	now := time.Now()
+	err = scanByCursor(ctx, s.db, selectBestFirstPageSQL, selectBestNextPageSQL, func(rows *sql.Rows) ([]any, error) {
 		ub := &repository_impl.UserBest{}
 		var last, total string
 		if err := rows.Scan(&ub.UserId, &ub.UserName, &ub.Score.Stage, &last,
@@ -282,24 +345,31 @@ func (s *Syncer) RebuildFromDB(ctx context.Context) (int, error) {
 		if ub.Score.TotalCultivation, err = vo.ParseCultivation(total); err != nil {
 			return nil, fmt.Errorf("user %s total_cultivation: %w", ub.UserId, err)
 		}
-		if err := s.storage.RestoreBest(ctx, ub); err != nil {
+		week, month, err := s.storage.RestoreBest(ctx, ub, gen, now)
+		if err != nil {
 			return nil, err
 		}
-		count++
+		result.Players++
+		if week {
+			result.Weekly++
+		}
+		if month {
+			result.Monthly++
+		}
 		return []any{ub.UserId}, nil
 	})
 	if err != nil {
-		return count, fmt.Errorf("rebuild from user_best_score: %w", err)
+		return result, fmt.Errorf("rebuild from user_best_score: %w", err)
 	}
-	return count, nil
+	return result, nil
 }
 
-// 重建按主键 user_id 游标分页(scanByCursor)。
+// 重建只读当前成绩(status=0,不含被清榜软删除的行),走 idx_status_user,按 user_id 游标分页(scanByCursor)。
 const (
 	selectBestColumns = `SELECT user_id, user_name, stage, stage_cultivation, total_cultivation, achieved_at,
   client_ip, province, city, seed FROM user_best_score`
 	selectBestFirstPageSQL = selectBestColumns + `
-ORDER BY user_id LIMIT ?`
+WHERE status = 0 ORDER BY user_id LIMIT ?`
 	selectBestNextPageSQL = selectBestColumns + `
-WHERE user_id > ? ORDER BY user_id LIMIT ?`
+WHERE status = 0 AND user_id > ? ORDER BY user_id LIMIT ?`
 )

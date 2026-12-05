@@ -7,8 +7,10 @@ import (
 	achievementapp "fc_server/internal/domain/achievement/application"
 	"fc_server/internal/domain/person/application"
 	"fc_server/internal/domain/person/provider"
+	rankrepo "fc_server/internal/domain/rank/repository"
 	recordapp "fc_server/internal/domain/record/application"
 	runapp "fc_server/internal/domain/run/application"
+	"fc_server/internal/processor/middleware"
 )
 
 // ErrBodyTooLarge 请求体超过上限,HTTP 层返回 413。
@@ -35,6 +37,16 @@ func ErrorStatus(err error) (int, string) {
 		return http.StatusConflict, err.Error()
 	case errors.Is(err, runapp.ErrTooManyRuns):
 		return http.StatusTooManyRequests, "too many runs started, retry later"
+	case errors.Is(err, middleware.ErrAdminDisabled):
+		return http.StatusNotFound, "not found"
+	case errors.Is(err, middleware.ErrAdminDenied):
+		return http.StatusForbidden, "admin authorization failed"
+	case errors.Is(err, rankrepo.ErrResetRunning):
+		return http.StatusConflict, "leaderboard reset already in progress"
+	case errors.Is(err, rankrepo.ErrMySQLNotConfigured):
+		return http.StatusConflict, "mysql is not configured"
+	case errors.Is(err, rankrepo.ErrRankResetting):
+		return http.StatusServiceUnavailable, "leaderboard is being reset, retry later"
 	case errors.Is(err, ErrBodyTooLarge):
 		return http.StatusRequestEntityTooLarge, "request body too large"
 	case errors.Is(err, provider.ErrInvalidCode):
