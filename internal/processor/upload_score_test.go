@@ -119,7 +119,7 @@ var (
 
 func initRank(fake *fakeStorage) {
 	impl.Init(fake, 100, 10)
-	Init(100_000, false)
+	Init(100_000, false, "")
 	testRuns = runtest.NewRuns()
 	runimpl.Init(testRuns, runtest.NewLimiter(), runimpl.Options{TicketTTL: time.Hour, StartLimit: 1000, StartWindow: time.Hour})
 }

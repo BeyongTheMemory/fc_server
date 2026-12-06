@@ -63,7 +63,7 @@ func Init(cfg *config.Config) *App {
 	repository_impl.Init(cfg)
 	storage := repository_impl.GetRankRedisStorage()
 	impl.Init(storage, cfg.RankLimit, cfg.RegionMinPlayers)
-	processor.Init(cfg.MaxStage, cfg.LeaderboardHidden)
+	processor.Init(cfg.MaxStage, cfg.LeaderboardHidden, cfg.FriendBoardVersion)
 
 	redisClient := storage.Client()
 	playerStorage := repository_impl.NewPlayerRedisStorage(redisClient)

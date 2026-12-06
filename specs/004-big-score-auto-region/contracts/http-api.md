@@ -59,7 +59,7 @@ Success data:
 
 需要 token。请求体 `{}`，内容被忽略（不接受客户端地区）。
 
-Response：`hidden`、`global`、`region`、`friend`；每个可用类别含 `all`/`month`/`week` 三个窗口，不可用为 null。
+Response：`hidden`、`friend_board_version`（见 specs/008）、`global`、`region`、`friend`；每个可用类别含 `all`/`month`/`week` 三个窗口，不可用为 null。
 
 - `region` 按玩家已保存的省市计算；没有保存地区时为 null，天榜与人榜照常返回。
 - 每个窗口独立判断：该城市人数 ≥ `REGION_MIN_PLAYERS`（默认 10）用城市榜（`scope:"city"`、`address:"杭州市"`、`address_level:2`），否则用省榜（`scope:"province"`、`address:"浙江省"`、`address_level:1`）。只有省份没有城市时直接用省榜。

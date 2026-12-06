@@ -53,6 +53,10 @@ type Config struct {
 	MaxCultivationDigits int   // 修为十进制位数上限(specs/004),默认 1024,范围 16~4096
 	RegionMinPlayers     int   // 城市榜至少需要的人数,不足时地榜显示省份榜
 	LeaderboardHidden    bool  // 为 true 时 fetch_rank 返回 hidden=true,前端隐藏整个排行榜
+	// FriendBoardVersion 人榜镜像版本号,由 fetch_rank 原样下发。客户端把它写进微信云存储的每条
+	// 成绩镜像,读取时只认版本相同的记录。改这个值并重启即可让好友端留存的旧镜像整体失效;
+	// 为空表示不启用版本校验(客户端沿用旧行为)。内容不透明,客户端只做相等比较。
+	FriendBoardVersion   string
 
 	RunTicketTTL       time.Duration // 对局票有效期
 	RunStartLimit      int           // 每个玩家每小时最多开局次数
@@ -116,6 +120,7 @@ func Load() *Config {
 	c.LocationRefreshInterval = c.strictDuration("LOCATION_REFRESH_INTERVAL", 24*time.Hour)
 	c.RegionMinPlayers = c.strictInt("REGION_MIN_PLAYERS", 10)
 	c.LeaderboardHidden = c.strictBool("LEADERBOARD_HIDDEN", false)
+	c.FriendBoardVersion = strings.TrimSpace(os.Getenv("FRIEND_BOARD_VERSION"))
 	c.RunTicketTTL = c.strictDuration("RUN_TICKET_TTL", 30*24*time.Hour)
 	c.RunStartLimit = c.strictInt("RUN_START_LIMIT", 60)
 	c.MinSecondsPerStage = c.strictInt("MIN_SECONDS_PER_STAGE", 0)

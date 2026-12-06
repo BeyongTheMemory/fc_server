@@ -35,9 +35,10 @@ func FetchRankList(ctx context.Context, userID string) (*dto.FetchRankListRespon
 		return nil, err
 	}
 	return &dto.FetchRankListResponse{
-		Global: dto.NewBoardSetDto(boards.Global, players),
-		Region: dto.NewBoardSetDto(boards.Region, players),
-		Friend: dto.NewBoardSetDto(boards.Friend, players),
+		FriendBoardVersion: friendBoardVersion,
+		Global:             dto.NewBoardSetDto(boards.Global, players),
+		Region:             dto.NewBoardSetDto(boards.Region, players),
+		Friend:             dto.NewBoardSetDto(boards.Friend, players),
 	}, nil
 }
 

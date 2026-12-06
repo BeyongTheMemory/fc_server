@@ -124,6 +124,8 @@ user_id = "wx_" + base64url_without_padding(SHA256("v1\0" + appid + "\0" + openi
 
 `hidden`：服务端配置 `LEADERBOARD_HIDDEN=true` 时为 `true`，此时三类榜单都是 `null`。前端读到 `true` 时隐藏整个排行榜（入口、页面、我的排名），不显示空榜或报错；每次以接口返回为准，不跨启动缓存。
 
+`friend_board_version`：服务端配置 `FRIEND_BOARD_VERSION` 的值，未配置时为空字符串。供开放数据域人榜使用：客户端把它写进微信云存储的每条成绩镜像，读取好友镜像时只认版本完全相同的记录，为空时不校验。内容不透明，只做相等比较，不跨启动缓存。背景见 specs/008-friend-board-version。
+
 | 榜单 | 含义 | 为 null 的情况 |
 |---|---|---|
 | `global` 天榜 | 全国所有玩家 | 不会 |

@@ -27,11 +27,20 @@ import (
 //   - 读到 hidden=true 时隐藏整个排行榜(入口按钮、页面与“我的排名”都不显示),不要显示空榜或报错;
 //     不要缓存该状态到下次启动,每次进入排行榜前以接口返回为准。
 //   - hidden=false 时按 global/region/friend 正常展示。
+// friend_board_version 供开放数据域人榜使用(服务端配置 FRIEND_BOARD_VERSION)。
+//
+// 客户端要求:
+//   - 把它原样写进微信云存储的每条成绩镜像,读取好友镜像时只认版本完全相同的记录,
+//     不同或缺失一律丢弃。内容不透明,只做相等比较,不要解析或推断其含义。
+//   - 为空字符串时不做版本校验,沿用旧行为;不要缓存该值,每次以本次 fetch_rank 返回为准。
+//   - 运营改这个值的目的就是让好友端留存的旧镜像整体失效,随后各玩家上线会重新写入,
+//     期间人榜变少属于预期;hidden=true 时本字段无意义。
 type FetchRankListResponse struct {
-	Hidden bool         `json:"hidden"`
-	Global *BoardSetDto `json:"global"`
-	Region *BoardSetDto `json:"region"`
-	Friend *BoardSetDto `json:"friend"`
+	Hidden             bool         `json:"hidden"`
+	FriendBoardVersion string       `json:"friend_board_version"`
+	Global             *BoardSetDto `json:"global"`
+	Region             *BoardSetDto `json:"region"`
+	Friend             *BoardSetDto `json:"friend"`
 }
 
 // BoardSetDto 一类榜单的三个时间窗口。

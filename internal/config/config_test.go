@@ -102,6 +102,9 @@ func TestAuthDefaults(t *testing.T) {
 	if cfg.LeaderboardHidden {
 		t.Error("LeaderboardHidden should default to false")
 	}
+	if cfg.FriendBoardVersion != "" {
+		t.Errorf("FriendBoardVersion = %q, want empty (version check disabled)", cfg.FriendBoardVersion)
+	}
 	if cfg.MaxStage != 100_000 || cfg.RegionMinPlayers != 10 {
 		t.Errorf("score limits = %d/%d", cfg.MaxStage, cfg.RegionMinPlayers)
 	}
@@ -131,6 +134,7 @@ func TestAuthOverrides(t *testing.T) {
 	t.Setenv("TRUSTED_PROXIES", "10.0.0.1, 192.168.0.0/16 ,")
 	t.Setenv("CORS_ALLOW_ORIGINS", "http://localhost:7456")
 	t.Setenv("REBUILD_PLAYER_FROM_DB", "true")
+	t.Setenv("FRIEND_BOARD_VERSION", "  2026-12-a \n")
 
 	cfg := Load()
 	if err := cfg.Validate(); err != nil {
@@ -145,6 +149,9 @@ func TestAuthOverrides(t *testing.T) {
 	}
 	if len(cfg.CORSAllowOrigins) != 1 || cfg.CORSAllowOrigins[0] != "http://localhost:7456" {
 		t.Errorf("CORSAllowOrigins = %v", cfg.CORSAllowOrigins)
+	}
+	if cfg.FriendBoardVersion != "2026-12-a" {
+		t.Errorf("FriendBoardVersion = %q, want trimmed value", cfg.FriendBoardVersion)
 	}
 }
 

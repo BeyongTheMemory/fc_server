@@ -157,14 +157,39 @@ func TestMemberIDsDeduplicates(t *testing.T) {
 	}
 }
 
+// 人榜镜像版本号原样下发;未配置时为空字符串,客户端据此跳过版本校验。
+func TestFetchRankReturnsFriendBoardVersion(t *testing.T) {
+	global := entity.NewRankResult("", vo.Nation)
+	fake := &fakeStorage{boards: []*entity.RankResult{global}}
+	initRank(fake)
+	setupPlayers(t)
+
+	resp, err := FetchRankList(context.Background(), testUserID)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if resp.FriendBoardVersion != "" {
+		t.Errorf("default friend_board_version = %q, want empty", resp.FriendBoardVersion)
+	}
+
+	Init(100_000, false, "2026-12-a")
+	t.Cleanup(func() { Init(100_000, false, "") })
+	if resp, err = FetchRankList(context.Background(), testUserID); err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if resp.FriendBoardVersion != "2026-12-a" {
+		t.Errorf("friend_board_version = %q, want configured value", resp.FriendBoardVersion)
+	}
+}
+
 func TestFetchRankHiddenReturnsNoBoards(t *testing.T) {
 	global := entity.NewRankResult("", vo.Nation)
 	global.ScoreMetaList = []*vo.ScoreMeta{{UserInfo: &vo.UserInfo{UserId: testUserID}, Score: score(1)}}
 	fake := &fakeStorage{boards: []*entity.RankResult{global}}
 	initRank(fake)
 	setupPlayers(t)
-	Init(100_000, true)
-	t.Cleanup(func() { Init(100_000, false) })
+	Init(100_000, true, "v1")
+	t.Cleanup(func() { Init(100_000, false, "") })
 
 	resp, err := FetchRankList(context.Background(), testUserID)
 	if err != nil {

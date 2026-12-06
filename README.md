@@ -64,6 +64,7 @@ go run .
 | `LOCATION_QPS` | `5` | 全局(所有实例共享,存 Redis)每秒最多调用地图服务次数,对应腾讯 Key 的并发配额;名额用完时最多等 1 秒,仍无名额返回 503 |
 | `LOCATION_DAILY_LIMIT` | `6000` | 全局每日(北京时间)最多调用地图服务次数,对应 Key 的日配额;用完返回 503 |
 | `LEADERBOARD_HIDDEN` | `false` | `true` 时 `fetch_rank` 返回 `hidden:true` 且不返回任何榜单,前端隐藏整个排行榜(改后需重启) |
+| `FRIEND_BOARD_VERSION` | 空 | 人榜(开放数据域)镜像版本号,`fetch_rank` 原样下发为 `friend_board_version`。客户端只显示版本相同的好友镜像,改值并重启即可让好友端留存的旧镜像整体失效(如清榜后);为空不校验版本。见 specs/008(改后需重启) |
 | `REGION_MIN_PLAYERS` | `10` | 城市榜至少需要的人数,不足时地榜显示省份榜;`0` 表示总用城市榜 |
 | `REBUILD_RANK_FROM_DB` | `false` | `true` 时启动前从 MySQL 重建 Redis 榜单(与 `POST /admin/rank/rebuild` 相同,周/月榜尽力恢复) |
 | `WECHAT_APP_ID` | **必填** | 小游戏 AppID |

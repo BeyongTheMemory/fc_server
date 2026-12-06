@@ -272,7 +272,7 @@ func setup(t *testing.T, cfg *config.Config) *harness {
 	recordimpl.Init(h.records, h.history)
 	achievementimpl.Init(h.achieved, h.stats, nil)
 	runimpl.Init(h.runs, runtest.NewLimiter(), runimpl.Options{TicketTTL: time.Hour, StartLimit: 100, StartWindow: time.Hour})
-	processor.Init(100_000, false)
+	processor.Init(100_000, false, "")
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
