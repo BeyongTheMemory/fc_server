@@ -12,6 +12,7 @@ import (
 
 type fakeStorage struct {
 	best       map[string]vo.Score
+	dreamBest  map[string]vo.Score
 	cityCounts map[string]int64 // window → 城市榜人数
 	boards     map[string][]*vo.ScoreMeta
 	members    map[string][]*vo.ScoreMeta // window → 成员当期成绩
@@ -25,6 +26,7 @@ type fakeStorage struct {
 func newFakeStorage() *fakeStorage {
 	return &fakeStorage{
 		best:       map[string]vo.Score{},
+		dreamBest:  map[string]vo.Score{},
 		cityCounts: map[string]int64{},
 		boards:     map[string][]*vo.ScoreMeta{},
 		members:    map[string][]*vo.ScoreMeta{},
@@ -40,6 +42,18 @@ func (f *fakeStorage) UploadBest(_ context.Context, _ *vo.Location, user *vo.Use
 		return false, cur, nil
 	}
 	f.best[user.UserId] = score
+	return true, score, nil
+}
+
+func (f *fakeStorage) UploadDreamBest(_ context.Context, user *vo.UserInfo, score vo.Score, _ string) (bool, vo.Score, error) {
+	if f.err != nil {
+		return false, vo.Score{}, f.err
+	}
+	cur, ok := f.dreamBest[user.UserId]
+	if ok && cur.Compare(score) >= 0 {
+		return false, cur, nil
+	}
+	f.dreamBest[user.UserId] = score
 	return true, score, nil
 }
 
@@ -215,8 +229,51 @@ func TestGetRankPassesLimitAndUserId(t *testing.T) {
 	if _, err := GetRankApplicationImpl().GetRank(context.Background(), hangzhou, "u_9", nil); err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
-	if fake.gotLimit != 42 || fake.gotUserId != "u_9" || len(fake.gotRefs) != 6 {
+	if fake.gotLimit != 42 || fake.gotUserId != "u_9" || len(fake.gotRefs) != 9 {
 		t.Errorf("limit/user/refs = %d/%s/%d", fake.gotLimit, fake.gotUserId, len(fake.gotRefs))
+	}
+}
+
+func TestGetRankDreamBoards(t *testing.T) {
+	for _, loc := range []*vo.Location{nil, hangzhou} {
+		fake := newFakeStorage()
+		Init(fake, 42, 10)
+		got, err := GetRankApplicationImpl().GetRank(context.Background(), loc, "u_9", nil)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if len(got.Global) != 3 || len(got.Dream) != 3 || (loc == nil) != (got.Region == nil) {
+			t.Fatalf("loc %v: global/dream/region = %d/%d/%v", loc, len(got.Global), len(got.Dream), got.Region)
+		}
+		for i, b := range got.Dream {
+			if b.Scope != entity.ScopeDream || b.Window != entity.Windows[i] || b.AddressLevel != vo.Nation {
+				t.Errorf("dream board %d = %+v", i, b)
+			}
+		}
+		for _, b := range append(got.Global, got.Region...) {
+			if b.Scope == entity.ScopeDream {
+				t.Errorf("non-dream board marked dream: %+v", b)
+			}
+		}
+		dreamRefs := fake.gotRefs[len(fake.gotRefs)-3:]
+		for _, ref := range dreamRefs {
+			if ref.Board != repository.BoardDream || ref.Level != vo.Nation {
+				t.Errorf("dream ref = %+v", ref)
+			}
+		}
+	}
+}
+
+func TestUploadDreamScoreIsIndependent(t *testing.T) {
+	fake := newFakeStorage()
+	Init(fake, 42, 10)
+	app := GetRankApplicationImpl()
+	user := &vo.UserInfo{UserId: "u_1"}
+	if updated, best, err := app.UploadDreamScore(context.Background(), user, sc(5, 1, 1), ""); err != nil || !updated || best != sc(5, 1, 1) {
+		t.Fatalf("dream upload = %v %+v %v", updated, best, err)
+	}
+	if _, ok := fake.best["u_1"]; ok {
+		t.Error("dream score must not touch the ranked best")
 	}
 }
 

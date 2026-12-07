@@ -28,8 +28,11 @@ func (r *WechatLoginRequest) Validate() error {
 	return nil
 }
 
+// WechatLoginResponse invite_code 是该账号固定的公开邀请码(specs/009),跨设备、续签、重新登录都相同,
+// 分享卡片以 invite=<invite_code> 携带;与 token、OpenID 无关。
 type WechatLoginResponse struct {
-	Token     string   `json:"token"`
-	ExpiresAt int64    `json:"expires_at"`
-	User      *UserDto `json:"user"`
+	Token      string   `json:"token"`
+	ExpiresAt  int64    `json:"expires_at"`
+	User       *UserDto `json:"user"`
+	InviteCode string   `json:"invite_code"`
 }

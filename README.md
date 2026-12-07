@@ -7,6 +7,7 @@
 - **持久备份**:后台任务将增量(脏集)定期同步到 MySQL(`user_best_score` 最好成绩、`player_profile` 玩家资料);支持从 MySQL 全量重建 Redis
 - **游戏记录**:玩家上报的任意 JSON 记录先进 Redis 队列,后台批量追加到 MySQL `player_game_record`(按 `user_id` 索引,一人多条)
 - **来源 IP**:成绩(创下最好成绩的那次上报)、游戏记录、成就(首次解锁)都随数据保存 `client_ip`,用于排查刷榜;请求日志也记录 `client_ip`
+- **道友关系**:每个账号一个固定的公开邀请码(登录时返回),分享卡片携带它;其他玩家点开卡片登录后经 `POST /dao_friends/bind` 建立双向道友关系。Redis 在线判重,后台异步写入 MySQL `player_invite_code`、`dao_friend`(见 [specs/009](specs/009-dao-friends/))
 - **成就**:结构化上报(`achievement_id` + 可选解锁时间与 JSON 附加信息),每人每项只记首次解锁,Redis 判重后异步写入 MySQL `player_achievement`
 - **架构**:processor(HTTP/DTO)→ application(领域应用)→ repository 接口 ← infrastructure(Redis/MySQL/微信实现),详见 [spec/constitution](.specify/memory/constitution.md)、[specs/001](specs/001-regional-rank-and-save/) 与 [specs/002](specs/002-wechat-login/)
 
@@ -35,7 +36,7 @@ go run .
 
 | 变量 | 来源 | 说明 |
 |---|---|---|
-| `MYSQL_ADDRESS` / `MYSQL_USERNAME` / `MYSQL_PASSWORD` | 云托管自动注入 | 服务据此拼出连接(utf8mb4);库名取 `MYSQL_DATABASE`,默认 `fc`。库不存在时启动时自动创建,4 张表在第一轮同步时自动创建(也可手动执行 `deploy/schema.sql`)。**已有表的结构变更不会自动执行**:服务只核对结构,不符时同步报错并在日志里指出要执行的 `deploy/migrations/` 脚本 |
+| `MYSQL_ADDRESS` / `MYSQL_USERNAME` / `MYSQL_PASSWORD` | 云托管自动注入 | 服务据此拼出连接(utf8mb4);库名取 `MYSQL_DATABASE`,默认 `fc`。库不存在时启动时自动创建,6 张表在第一轮同步时自动创建(也可手动执行 `deploy/schema.sql`)。**已有表的结构变更不会自动执行**:服务只核对结构,不符时同步报错并在日志里指出要执行的 `deploy/migrations/` 脚本 |
 | `WECHAT_APP_ID` / `WECHAT_APP_SECRET` | **需手动添加** | 小游戏 AppID 与 AppSecret,缺失则服务拒绝启动 |
 | `REDIS_ADDR` / `REDIS_PASSWORD` | **需手动添加** | 云托管不提供 Redis,需购买**腾讯云数据库 Redis**,地域与云托管环境相同(如 ap-shanghai),并放在云托管环境所在的 VPC 内,填内网地址,如 `10.0.0.12:6379`。缺失则服务启动失败 |
 | 其余 | 可选 | 见下表,如 `LEADERBOARD_HIDDEN`、`MIN_SECONDS_PER_STAGE` |
@@ -82,7 +83,7 @@ go run .
 | `RUN_START_LIMIT` | `60` | 每个玩家每小时最多开局次数 |
 | `MIN_SECONDS_PER_STAGE` | `0` | 每关最短耗时(秒),快于 关卡数×该值 的成绩被拒;0 为关闭 |
 | `GAME_RECORD_QUEUE_MAX` | `100000` | 游戏记录、成就各自在 Redis 中等待写入 MySQL 的最大积压条数,满了返回 503 |
-| `REBUILD_PLAYER_FROM_DB` | `false` | `true` 时启动前从 MySQL 按版本恢复玩家资料(Redis 丢失后、开放登录前使用) |
+| `REBUILD_PLAYER_FROM_DB` | `false` | `true` 时启动前从 MySQL 按版本恢复玩家资料,并一起恢复邀请码与道友关系(Redis 丢失后、开放登录前使用;否则老玩家会拿到新邀请码,已发出的分享卡片失效) |
 | `REBUILD_GAME_HISTORY_FROM_DB` | `false` | `true` 时启动前从 MySQL 回填每个玩家最近 100 局历史摘要(Redis 丢失后使用) |
 | `ADMIN_DATE` | (空) | 管理员接口允许调用的日期,`YYYY-MM-DD`(北京时间);只有当天可用。为空时 `/admin/*` 返回 404。见下方「管理员接口 SOP」 |
 | `ADMIN_PASSWORD` | (空) | 管理员接口密码,至少 16 个字符;为空时 `/admin/*` 返回 404。不得写入源码/文档/前端 |
@@ -115,7 +116,9 @@ logs/
 curl -s -X POST localhost:8081/auth/wechat -H 'Content-Type: application/json' -d '{"code":"<wx.login 返回的 code>"}'
 ```
 
-→ `{"code":200,"data":{"token":"…","expires_at":1793923200,"user":{"user_id":"wx_…","nickname":"无名","avatar_url":""}},"msg":""}`
+→ `{"code":200,"data":{"token":"…","expires_at":1793923200,"user":{"user_id":"wx_…","nickname":"无名","avatar_url":""},"invite_code":"dY8z2rFvS3mK9pWq6uH4Xg"},"msg":""}`
+
+`invite_code` 是该账号固定的公开邀请码(22 位 base64url,老账号在首次登录时补建),跨设备、续签、重新登录都相同;取不到时整个登录返回 503。
 
 ### GET /users/me · PATCH /users/me/profile · POST /auth/logout
 
@@ -129,7 +132,9 @@ curl -s -X PATCH localhost:8081/users/me/profile -H "Authorization: Bearer $TOKE
 curl -s -X POST localhost:8081/runs/start -H "Authorization: Bearer $TOKEN"
 ```
 
-→ `{"code":200,"data":{"run_id":"…","seed":"Ab3dE9xQ","started_at_ms":…,"expires_at_ms":…},"msg":""}`。普通局用服务端下发的种子,结束时凭 `run_id` 上报成绩,每局只能提交一份;梦蝶局不领票、不上报。见 [specs/005](specs/005-run-ticket/contracts/http-api.md)。
+→ `{"code":200,"data":{"run_id":"…","seed":"Ab3dE9xQ","started_at_ms":…,"expires_at_ms":…},"msg":""}`。普通局用服务端下发的种子,结束时凭 `run_id` 上报成绩,每局只能提交一份。见 [specs/005](specs/005-run-ticket/contracts/http-api.md)。
+
+梦蝶局用 `POST /runs/dream/start`(请求 `{"seed":"梦蝶 000123-X"}`)领取 `mode:"dream"` 的票,成绩凭同一个 `/upload_score` 上报后只进冥榜,`/fetch_rank` 的 `dream` 字段返回冥榜。见 [specs/010](specs/010-dream-board/contracts/http-api.md)。
 
 ### POST /upload_score(需要 token)
 
@@ -158,6 +163,14 @@ curl -s -X POST localhost:8081/location/resolve -H "Authorization: Bearer $TOKEN
 ### POST /friends/sync(需要 token)
 
 客户端先 `wx.login` 取新 code,再调用 `wx.getRelationFriendList`,把 `code`、`encryptedData`、`iv` 一起提交;服务端用 code 换 `session_key` 解密出同玩好友并保存 30 天,供人榜使用。完整步骤见契约与 `dto/friend.go`。
+
+### POST /dao_friends/bind(需要 token)
+
+```bash
+curl -s -X POST localhost:8081/dao_friends/bind -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"invite_code":"dY8z2rFvS3mK9pWq6uH4Xg"}'
+```
+
+→ `{"code":200,"data":{"status":"created"},"msg":""}`。用分享人的邀请码为当前玩家建立双向道友关系,接收人只取自 token。`status`:`created` 首次结缘、`already_bound` 已存在(重试、互点)、`self` 本人的卡片、`invalid_invite` 码不存在,四种都是 200。码格式不符(16–64 个 `[A-Za-z0-9_-]`)返回 400,每个玩家每小时最多 60 次,超出返回 429。见 [specs/009](specs/009-dao-friends/spec.md)。
 
 ### POST /upload_game_record(需要 token)
 

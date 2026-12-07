@@ -13,7 +13,7 @@ import (
 // 并在日志里写明缺什么、该执行哪个脚本,Redis 侧照常服务,待同步数据留在 Redis 里等结构就绪后再写。
 var errSchemaOutdated = errors.New("mysql schema is outdated")
 
-const schemaMigrationHint = "apply deploy/migrations/20261206_soft_delete.sql"
+const schemaMigrationHint = "apply deploy/migrations/20261206_soft_delete.sql (user_best_score) or 20261207_dream_board.sql (user_dream_best_score)"
 
 // requireColumn 确认已有表有某列。
 func requireColumn(ctx context.Context, db *sql.DB, table, column string) error {

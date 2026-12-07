@@ -16,6 +16,8 @@ import (
 )
 
 // luaUploadBest 原子完成一次成绩上报:
+//   - ARGV[19] 为榜单类别的 key 前缀(普通榜 lb:,冥榜 lb:dream:,见 redis_keys.go),KEYS[1]/[2]/[3]/[4]
+//     为同一类别的总榜元数据、待同步脏集、周/月元数据 key;两类成绩互不影响;
 //   - 每个窗口都写全国榜({base}global,天榜)与省/市两级地区榜,成员编码见 encodeMember;
 //   - 总榜:只升不降(比较成绩编码 skey,见 scoreKey,依次比较关卡、最后一关修为、修为总数);
 //     刷新纪录时把旧成员从旧地区榜移除、
@@ -47,6 +49,7 @@ local wTTL, mTTL = tonumber(ARGV[12]), tonumber(ARGV[13])
 local member = ARGV[14]
 local skey = ARGV[15]
 local ip = ARGV[16]
+local base = ARGV[19]
 
 local function boardKeys(base, p, c)
   local ks = {base .. 'global'}
@@ -114,7 +117,7 @@ end
 
 local updated = 0
 if better(userKey) then
-  replaceEntry(userKey, 'lb:', nil)
+  replaceEntry(userKey, base, nil)
   if markDirty == '1' then
     redis.call('SADD', dirtyKey, uid)
   end
@@ -125,10 +128,10 @@ elseif markDirty == '1' and redis.call('HGET', userKey, 'name') ~= name then
 end
 
 if wWin ~= '' then
-  updateWindow(wUserKey, 'lb:w:' .. wWin .. ':', wWin, wTTL)
+  updateWindow(wUserKey, base .. 'w:' .. wWin .. ':', wWin, wTTL)
 end
 if mWin ~= '' then
-  updateWindow(mUserKey, 'lb:m:' .. mWin .. ':', mWin, mTTL)
+  updateWindow(mUserKey, base .. 'm:' .. mWin .. ':', mWin, mTTL)
 end
 
 local best = redis.call('HMGET', userKey, 'stage', 'scult', 'tcult', 'seed')
@@ -182,10 +185,20 @@ var resetWait = 5 * time.Second
 const resetPollInterval = 200 * time.Millisecond
 
 func (r *RankRedisStorage) UploadBest(ctx context.Context, location *vo.Location, user *vo.UserInfo, score vo.Score, clientIP string) (bool, vo.Score, error) {
+	return r.uploadLive(ctx, rankedNS, location, user, score, clientIP)
+}
+
+// UploadDreamBest 冥榜只有全国一级,不带地区;刷新纪录时放进冥榜自己的脏集,同步到 user_dream_best_score。
+func (r *RankRedisStorage) UploadDreamBest(ctx context.Context, user *vo.UserInfo, score vo.Score, clientIP string) (bool, vo.Score, error) {
+	return r.uploadLive(ctx, dreamNS, nil, user, score, clientIP)
+}
+
+// uploadLive 玩家实时上报:清榜期间最多等待 resetWait 后重试。
+func (r *RankRedisStorage) uploadLive(ctx context.Context, ns boardNamespace, location *vo.Location, user *vo.UserInfo, score vo.Score, clientIP string) (bool, vo.Score, error) {
 	deadline := time.Now().Add(resetWait)
 	for {
 		now := time.Now()
-		updated, best, err := r.uploadBest(ctx, location, user, score, clientIP, now.Unix(), weekWindowId(now), monthWindowId(now), true, "")
+		updated, best, err := r.uploadBest(ctx, ns, location, user, score, clientIP, now.Unix(), weekWindowId(now), monthWindowId(now), true, "")
 		if !errors.Is(err, repository.ErrRankResetting) || now.Add(resetPollInterval).After(deadline) {
 			return updated, best, err
 		}
@@ -199,7 +212,7 @@ func (r *RankRedisStorage) UploadBest(ctx context.Context, location *vo.Location
 
 // uploadBest 空窗口期号表示跳过对应窗口榜(重建场景仅恢复总榜,R12)。
 // expectedGen 非空时(重建)要求清榜代数仍是它,见 luaUploadBest。
-func (r *RankRedisStorage) uploadBest(ctx context.Context, location *vo.Location, user *vo.UserInfo, score vo.Score, clientIP string, achievedAt int64, wWin, mWin string, markDirty bool, expectedGen string) (bool, vo.Score, error) {
+func (r *RankRedisStorage) uploadBest(ctx context.Context, ns boardNamespace, location *vo.Location, user *vo.UserInfo, score vo.Score, clientIP string, achievedAt int64, wWin, mWin string, markDirty bool, expectedGen string) (bool, vo.Score, error) {
 	loc := location
 	if loc == nil {
 		loc = &vo.Location{}
@@ -209,7 +222,7 @@ func (r *RankRedisStorage) uploadBest(ctx context.Context, location *vo.Location
 		dirtyFlag = "1"
 	}
 	res, err := uploadBestScript.Run(ctx, r.client,
-		[]string{userKey(user.UserId), keyDirtySet, wUserKey(user.UserId), mUserKey(user.UserId), keyResetLock, keyResetGen},
+		[]string{ns.userKey(user.UserId), ns.dirtyKey, ns.wUserKey(user.UserId), ns.mUserKey(user.UserId), keyResetLock, keyResetGen},
 		user.UserId, user.UserName,
 		strconv.FormatInt(score.Stage, 10),
 		score.StageCultivation.String(),
@@ -219,6 +232,7 @@ func (r *RankRedisStorage) uploadBest(ctx context.Context, location *vo.Location
 		encodeMember(score, achievedAt, user.UserId),
 		scoreKey(score),
 		clientIP, score.Seed, expectedGen,
+		ns.base,
 	).Slice()
 	if err != nil {
 		if isResettingReply(err) {
@@ -246,17 +260,28 @@ type windowContext struct {
 	winID   string // 月/周当期期号;总榜为空
 }
 
-func windowContextAt(window string, now time.Time) windowContext {
+func windowContextAt(board repository.Board, window string, now time.Time) windowContext {
+	ns := namespaceOf(board)
 	switch window {
 	case entity.WindowMonth:
 		id := monthWindowId(now)
-		return windowContext{base: monthBase(id), metaKey: mUserKey, winID: id}
+		return windowContext{base: ns.monthBase(id), metaKey: ns.mUserKey, winID: id}
 	case entity.WindowWeek:
 		id := weekWindowId(now)
-		return windowContext{base: weekBase(id), metaKey: wUserKey, winID: id}
+		return windowContext{base: ns.weekBase(id), metaKey: ns.wUserKey, winID: id}
 	default:
-		return windowContext{base: baseAll, metaKey: userKey}
+		return windowContext{base: ns.base, metaKey: ns.userKey}
 	}
+}
+
+// contextKey 一次查询里的一类榜单的一个窗口;同一窗口的普通榜与冥榜元数据不同。
+type contextKey struct {
+	board  repository.Board
+	window string
+}
+
+func contextKeyOf(ref repository.BoardRef) contextKey {
+	return contextKey{board: ref.Board, window: ref.Window}
 }
 
 // boardKey 榜单的 Redis key 与展示地址;地区路径不全时 key 为空。
@@ -264,6 +289,9 @@ func boardKey(ref repository.BoardRef, wc windowContext) (string, string) {
 	loc := ref.Location
 	if loc == nil {
 		loc = &vo.Location{}
+	}
+	if ref.Board == repository.BoardDream && ref.Level != vo.Nation {
+		return "", "" // 冥榜没有地区榜
 	}
 	switch ref.Level {
 	case vo.Nation:
@@ -283,7 +311,7 @@ func (r *RankRedisStorage) CountMembers(ctx context.Context, refs []repository.B
 	pipe := r.client.Pipeline()
 	cmds := make([]*redis.IntCmd, len(refs))
 	for i, ref := range refs {
-		if key, _ := boardKey(ref, windowContextAt(ref.Window, now)); key != "" {
+		if key, _ := boardKey(ref, windowContextAt(ref.Board, ref.Window, now)); key != "" {
 			cmds[i] = pipe.ZCard(ctx, key)
 		}
 	}
@@ -302,10 +330,10 @@ func (r *RankRedisStorage) CountMembers(ctx context.Context, refs []repository.B
 }
 
 // selfMembers 读取玩家在各窗口当期的榜单成员串(用于 ZREVRANK);当期无成绩为空串。
-func (r *RankRedisStorage) selfMembers(ctx context.Context, userId string, contexts map[string]windowContext) (map[string]string, error) {
-	out := make(map[string]string, len(contexts))
+func (r *RankRedisStorage) selfMembers(ctx context.Context, userId string, contexts map[contextKey]windowContext) (map[contextKey]string, error) {
+	out := make(map[contextKey]string, len(contexts))
 	pipe := r.client.Pipeline()
-	cmds := make(map[string]*redis.SliceCmd, len(contexts))
+	cmds := make(map[contextKey]*redis.SliceCmd, len(contexts))
 	for w, wc := range contexts {
 		cmds[w] = pipe.HMGet(ctx, wc.metaKey(userId), "member", "win")
 	}
@@ -327,9 +355,9 @@ func (r *RankRedisStorage) selfMembers(ctx context.Context, userId string, conte
 
 func (r *RankRedisStorage) GetBoards(ctx context.Context, refs []repository.BoardRef, userId string, limit int) ([]*entity.RankResult, error) {
 	now := time.Now()
-	contexts := map[string]windowContext{}
+	contexts := map[contextKey]windowContext{}
 	for _, ref := range refs {
-		contexts[ref.Window] = windowContextAt(ref.Window, now)
+		contexts[contextKeyOf(ref)] = windowContextAt(ref.Board, ref.Window, now)
 	}
 	self, err := r.selfMembers(ctx, userId, contexts)
 	if err != nil {
@@ -346,11 +374,11 @@ func (r *RankRedisStorage) GetBoards(ctx context.Context, refs []repository.Boar
 	pipe := r.client.Pipeline()
 	cmds := make([]boardCmds, len(refs))
 	for i, ref := range refs {
-		bc := boardCmds{wc: contexts[ref.Window]}
+		bc := boardCmds{wc: contexts[contextKeyOf(ref)]}
 		bc.key, bc.address = boardKey(ref, bc.wc)
 		if bc.key != "" {
 			bc.entries = pipe.ZRevRange(ctx, bc.key, 0, int64(limit-1))
-			if m := self[ref.Window]; m != "" {
+			if m := self[contextKeyOf(ref)]; m != "" {
 				bc.selfRank = pipe.ZRevRank(ctx, bc.key, m)
 			}
 		}
@@ -379,7 +407,7 @@ func (r *RankRedisStorage) GetBoards(ctx context.Context, refs []repository.Boar
 				queueMeta(bc.wc.metaKey(id))
 			}
 		}
-		if self[refs[i].Window] != "" {
+		if self[contextKeyOf(refs[i])] != "" {
 			queueMeta(bc.wc.metaKey(userId))
 		}
 	}
@@ -422,7 +450,7 @@ func (r *RankRedisStorage) GetBoards(ctx context.Context, refs []repository.Boar
 			if bc.selfRank != nil {
 				if rank, err := bc.selfRank.Result(); err == nil {
 					board.SelfRank = rank + 1
-					member := self[refs[i].Window]
+					member := self[contextKeyOf(refs[i])]
 					board.SelfScore, _, _, _ = decodeMember(member)
 					_, board.SelfScore.Seed = details(bc.wc.metaKey(userId), member)
 				}
@@ -438,7 +466,7 @@ func (r *RankRedisStorage) GetMemberBests(ctx context.Context, window string, us
 	if len(userIds) == 0 {
 		return out, nil
 	}
-	wc := windowContextAt(window, time.Now())
+	wc := windowContextAt(repository.BoardRanked, window, time.Now())
 	pipe := r.client.Pipeline()
 	cmds := make([]*redis.SliceCmd, len(userIds))
 	for i, id := range userIds {
@@ -487,7 +515,7 @@ func parseCultivation(v interface{}) vo.Cultivation {
 	return c
 }
 
-// UserBest 玩家历史最好成绩元数据快照,供 MySQL 同步与重建使用(仅总榜)。
+// UserBest 玩家历史最好成绩元数据快照,供 MySQL 同步与重建使用(仅总榜)。冥榜没有地区,Province/City 为空。
 type UserBest struct {
 	UserId     string
 	UserName   string
@@ -498,17 +526,27 @@ type UserBest struct {
 	City       string
 }
 
-// PopDirty 原子取走至多 n 个待同步玩家 ID;脏集为空时返回空切片。
+// PopDirty 普通榜的 PopDirtyIn。
 func (r *RankRedisStorage) PopDirty(ctx context.Context, n int64) ([]string, error) {
-	ids, err := r.client.SPopN(ctx, keyDirtySet, n).Result()
+	return r.PopDirtyIn(ctx, repository.BoardRanked, n)
+}
+
+// PopDirtyIn 原子取走某类榜单至多 n 个待同步玩家 ID;脏集为空时返回空切片。
+func (r *RankRedisStorage) PopDirtyIn(ctx context.Context, board repository.Board, n int64) ([]string, error) {
+	ids, err := r.client.SPopN(ctx, namespaceOf(board).dirtyKey, n).Result()
 	if err != nil && !errors.Is(err, redis.Nil) {
 		return nil, fmt.Errorf("pop dirty set: %w", err)
 	}
 	return ids, nil
 }
 
-// MarkDirty 将玩家 ID 放回脏集(同步失败时回补,重试安全)。
+// MarkDirty 普通榜的 MarkDirtyIn。
 func (r *RankRedisStorage) MarkDirty(ctx context.Context, ids []string) error {
+	return r.MarkDirtyIn(ctx, repository.BoardRanked, ids)
+}
+
+// MarkDirtyIn 将玩家 ID 放回某类榜单的脏集(同步失败时回补,重试安全)。
+func (r *RankRedisStorage) MarkDirtyIn(ctx context.Context, board repository.Board, ids []string) error {
 	if len(ids) == 0 {
 		return nil
 	}
@@ -516,7 +554,7 @@ func (r *RankRedisStorage) MarkDirty(ctx context.Context, ids []string) error {
 	for i, id := range ids {
 		members[i] = id
 	}
-	if err := r.client.SAdd(ctx, keyDirtySet, members...).Err(); err != nil {
+	if err := r.client.SAdd(ctx, namespaceOf(board).dirtyKey, members...).Err(); err != nil {
 		return fmt.Errorf("mark dirty: %w", err)
 	}
 	return nil
@@ -530,9 +568,14 @@ end
 return redis.call('HGETALL', KEYS[1])
 `)
 
-// GetUserBest 读取玩家总榜最好成绩元数据;不存在或正在清榜时 ok=false。
+// GetUserBest 普通榜的 GetUserBestIn。
 func (r *RankRedisStorage) GetUserBest(ctx context.Context, userId string) (*UserBest, bool, error) {
-	pairs, err := getUserBestScript.Run(ctx, r.client, []string{userKey(userId), keyResetLock}).StringSlice()
+	return r.GetUserBestIn(ctx, repository.BoardRanked, userId)
+}
+
+// GetUserBestIn 读取玩家在某类榜单的总榜最好成绩元数据;不存在或正在清榜时 ok=false。
+func (r *RankRedisStorage) GetUserBestIn(ctx context.Context, board repository.Board, userId string) (*UserBest, bool, error) {
+	pairs, err := getUserBestScript.Run(ctx, r.client, []string{namespaceOf(board).userKey(userId), keyResetLock}).StringSlice()
 	if err != nil {
 		return nil, false, fmt.Errorf("get user best %s: %w", userId, err)
 	}
@@ -568,7 +611,16 @@ func (r *RankRedisStorage) GetUserBest(ctx context.Context, userId string) (*Use
 // expectedGen 是开始重建时读到的清榜代数:正在清榜或期间清过榜时返回 repository.ErrRankResetting,
 // 不写入,防止清榜前从 MySQL 读出的成绩在清榜后写回。
 func (r *RankRedisStorage) RestoreBest(ctx context.Context, ub *UserBest, expectedGen int64, now time.Time) (week, month bool, err error) {
+	return r.RestoreBestIn(ctx, repository.BoardRanked, ub, expectedGen, now)
+}
+
+// RestoreBestIn 同 RestoreBest,写入指定类别的榜单;冥榜忽略地区。
+func (r *RankRedisStorage) RestoreBestIn(ctx context.Context, board repository.Board, ub *UserBest, expectedGen int64, now time.Time) (week, month bool, err error) {
+	ns := namespaceOf(board)
 	loc := &vo.Location{Province: ub.Province, City: ub.City}
+	if board == repository.BoardDream {
+		loc = &vo.Location{}
+	}
 	user := &vo.UserInfo{UserId: ub.UserId, UserName: ub.UserName}
 	at := time.Unix(ub.AchievedAt, 0)
 	wWin, mWin := "", ""
@@ -578,7 +630,7 @@ func (r *RankRedisStorage) RestoreBest(ctx context.Context, ub *UserBest, expect
 	if id := monthWindowId(now); monthWindowId(at) == id {
 		mWin, month = id, true
 	}
-	if _, _, err := r.uploadBest(ctx, loc, user, ub.Score, ub.ClientIP, ub.AchievedAt, wWin, mWin, false, strconv.FormatInt(expectedGen, 10)); err != nil {
+	if _, _, err := r.uploadBest(ctx, ns, loc, user, ub.Score, ub.ClientIP, ub.AchievedAt, wWin, mWin, false, strconv.FormatInt(expectedGen, 10)); err != nil {
 		return false, false, err
 	}
 	return week, month, nil

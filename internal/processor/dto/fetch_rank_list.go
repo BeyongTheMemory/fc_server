@@ -15,13 +15,16 @@ import (
 //     客户端显示地榜空态(引导开启位置用途授权或重试解析)。
 //   - friend(人榜):自己与同玩互动好友,需先调用 POST /friends/sync;从未同步或同步已过期(30 天)
 //     时 friend 为 null,客户端应先同步再刷新;已同步但好友都没有成绩时只有自己。
+//   - dream(冥榜):梦蝶局(POST /runs/dream/start 的票)成绩的全服榜,scope 为 "dream",不依赖好友或位置授权,
+//     总是返回三个窗口(没有成绩时为空榜)。条目的 seed 为该成绩原始票据的种子(最多 128 个 UTF-16 code unit),
+//     列表可省略显示,复制时用完整值。普通榜与冥榜的成绩互相独立。
 //
 // 客户端要求:
 //   - 地区只由服务端决定,请求里不传地区;重新解析或清除地区后,下次查询自动按新地区返回。
 //   - 三类榜单一起返回,切换 tab 不需要重复请求;返回结果可缓存几十秒,不要每帧请求。
 //   - 排名展示用 score_meta_list 中的 rank;自己的名次看 self_rank(0 = 未上榜)与 self_score。
 
-// FetchRankListResponse hidden=true 时(服务端配置 LEADERBOARD_HIDDEN)三类榜单均为 null。
+// FetchRankListResponse hidden=true 时(服务端配置 LEADERBOARD_HIDDEN)四类榜单(含冥榜)均为 null。
 //
 // 客户端要求:
 //   - 读到 hidden=true 时隐藏整个排行榜(入口按钮、页面与“我的排名”都不显示),不要显示空榜或报错;
@@ -41,6 +44,7 @@ type FetchRankListResponse struct {
 	Global             *BoardSetDto `json:"global"`
 	Region             *BoardSetDto `json:"region"`
 	Friend             *BoardSetDto `json:"friend"`
+	Dream              *BoardSetDto `json:"dream"`
 }
 
 // BoardSetDto 一类榜单的三个时间窗口。
@@ -51,7 +55,7 @@ type BoardSetDto struct {
 }
 
 type RankResultDto struct {
-	Scope         string          `json:"scope"`         // global / city / province / friend
+	Scope         string          `json:"scope"`         // global / city / province / friend / dream
 	Address       string          `json:"address"`       // 地榜为城市或省份名,其余为空
 	AddressLevel  uint16          `json:"address_level"` // 0 全国 1 省 2 市;人榜为 0
 	Window        string          `json:"window"`        // all=总榜 month=本月 week=本周

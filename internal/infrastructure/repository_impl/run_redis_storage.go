@@ -12,7 +12,7 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// 对局票: run:{run_id}  HASH user_id/seed/started_at_ms/expires_at_ms,
+// 对局票: run:{run_id}  HASH user_id/mode/seed/started_at_ms/expires_at_ms(旧票据没有 mode,按普通局处理),
 // 提交成绩后增加 submitted(成绩指纹)/submitted_at_ms;TTL 为对局票有效期。
 const keyPrefixRun = "run:"
 
@@ -51,6 +51,7 @@ func (s *RunRedisStorage) Create(ctx context.Context, run *entity.Run, ttl time.
 	_, err := s.client.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 		pipe.HSet(ctx, key,
 			"user_id", run.UserID,
+			"mode", entity.NormalizeMode(run.Mode),
 			"seed", run.Seed,
 			"started_at_ms", run.StartedAtMs,
 			"expires_at_ms", run.ExpiresAtMs)
@@ -74,7 +75,7 @@ func (s *RunRedisStorage) Get(ctx context.Context, runID string) (*entity.Run, e
 	started, _ := strconv.ParseInt(m["started_at_ms"], 10, 64)
 	expires, _ := strconv.ParseInt(m["expires_at_ms"], 10, 64)
 	return &entity.Run{
-		ID: runID, UserID: m["user_id"], Seed: m["seed"],
+		ID: runID, UserID: m["user_id"], Mode: entity.NormalizeMode(m["mode"]), Seed: m["seed"],
 		StartedAtMs: started, ExpiresAtMs: expires,
 		SubmittedFingerprint: m["submitted"],
 	}, nil

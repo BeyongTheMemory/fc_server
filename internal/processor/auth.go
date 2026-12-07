@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	daofriendimpl "fc_server/internal/domain/daofriend/application/impl"
 	"fc_server/internal/domain/person/application/impl"
 	"fc_server/internal/processor/dto"
 )
@@ -17,10 +18,17 @@ func WechatLogin(ctx context.Context, req *dto.WechatLoginRequest, clientIP stri
 	if err != nil {
 		return nil, err
 	}
+	// 老账号没有邀请码时在这里补建;取不到邀请码时整个登录返回 503,
+	// 客户端重新登录即可(新版分享入口依赖登录响应中的邀请码)。
+	inviteCode, err := daofriendimpl.GetDaoFriendApplicationImpl().InviteCode(ctx, res.Player.ID)
+	if err != nil {
+		return nil, err
+	}
 	return &dto.WechatLoginResponse{
-		Token:     res.Token,
-		ExpiresAt: res.ExpiresAt,
-		User:      dto.NewUserDto(res.Player),
+		Token:      res.Token,
+		ExpiresAt:  res.ExpiresAt,
+		User:       dto.NewUserDto(res.Player),
+		InviteCode: inviteCode,
 	}, nil
 }
 

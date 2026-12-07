@@ -9,7 +9,7 @@ import (
 	"fc_server/internal/processor/dto"
 )
 
-// FetchRankList 返回已认证玩家的天榜、地榜与人榜;"我的排名"只按登录身份计算,地榜按玩家保存的省市,
+// FetchRankList 返回已认证玩家的天榜、地榜、人榜与冥榜;"我的排名"只按登录身份计算,地榜按玩家保存的省市,
 // 榜单成员的昵称头像按其当前资料批量补全。
 func FetchRankList(ctx context.Context, userID string) (*dto.FetchRankListResponse, error) {
 	if leaderboardHide {
@@ -28,8 +28,8 @@ func FetchRankList(ctx context.Context, userID string) (*dto.FetchRankListRespon
 	if err != nil {
 		return nil, err
 	}
-	all := make([]*rankentity.RankResult, 0, len(boards.Global)+len(boards.Region)+len(boards.Friend))
-	all = append(append(append(all, boards.Global...), boards.Region...), boards.Friend...)
+	all := make([]*rankentity.RankResult, 0, len(boards.Global)+len(boards.Region)+len(boards.Friend)+len(boards.Dream))
+	all = append(append(append(append(all, boards.Global...), boards.Region...), boards.Friend...), boards.Dream...)
 	players, err := users.GetPlayers(ctx, memberIDs(all))
 	if err != nil {
 		return nil, err
@@ -39,6 +39,7 @@ func FetchRankList(ctx context.Context, userID string) (*dto.FetchRankListRespon
 		Global:             dto.NewBoardSetDto(boards.Global, players),
 		Region:             dto.NewBoardSetDto(boards.Region, players),
 		Friend:             dto.NewBoardSetDto(boards.Friend, players),
+		Dream:              dto.NewBoardSetDto(boards.Dream, players),
 	}, nil
 }
 

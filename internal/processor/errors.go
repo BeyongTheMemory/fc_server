@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	achievementapp "fc_server/internal/domain/achievement/application"
+	daofriendapp "fc_server/internal/domain/daofriend/application"
 	"fc_server/internal/domain/person/application"
 	"fc_server/internal/domain/person/provider"
 	rankrepo "fc_server/internal/domain/rank/repository"
@@ -31,7 +32,7 @@ func ErrorStatus(err error) (int, string) {
 		return http.StatusBadRequest, "invalid encrypted data, retry with a fresh wx.login code"
 	case errors.Is(err, application.ErrInvalidFriendData):
 		return http.StatusBadRequest, "friend data does not belong to current player"
-	case errors.Is(err, runapp.ErrRunNotFound), errors.Is(err, runapp.ErrRunTooFast):
+	case errors.Is(err, runapp.ErrRunNotFound), errors.Is(err, runapp.ErrRunTooFast), errors.Is(err, runapp.ErrInvalidSeed):
 		return http.StatusBadRequest, err.Error()
 	case errors.Is(err, runapp.ErrRunConflict), errors.Is(err, recordapp.ErrHistoryConflict):
 		return http.StatusConflict, err.Error()
@@ -59,14 +60,16 @@ func ErrorStatus(err error) (int, string) {
 		return http.StatusServiceUnavailable, "location service is busy, retry later"
 	case errors.Is(err, provider.ErrRiskBlocked):
 		return http.StatusForbidden, "login is temporarily unavailable"
-	case errors.Is(err, provider.ErrRateLimited), errors.Is(err, application.ErrTooManyAttempts):
+	case errors.Is(err, provider.ErrRateLimited), errors.Is(err, application.ErrTooManyAttempts),
+		errors.Is(err, daofriendapp.ErrTooManyBinds):
 		return http.StatusTooManyRequests, "too many requests, retry later"
 	case errors.Is(err, provider.ErrUpstreamTimeout):
 		return http.StatusGatewayTimeout, "upstream timeout"
 	case errors.Is(err, provider.ErrUpstream):
 		return http.StatusBadGateway, "upstream service error"
 	case errors.Is(err, application.ErrUnavailable), errors.Is(err, recordapp.ErrUnavailable),
-		errors.Is(err, achievementapp.ErrUnavailable), errors.Is(err, runapp.ErrUnavailable):
+		errors.Is(err, achievementapp.ErrUnavailable), errors.Is(err, runapp.ErrUnavailable),
+		errors.Is(err, daofriendapp.ErrUnavailable):
 		return http.StatusServiceUnavailable, "service unavailable"
 	default:
 		return http.StatusInternalServerError, "internal server error"

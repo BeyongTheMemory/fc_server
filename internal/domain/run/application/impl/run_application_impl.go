@@ -57,6 +57,25 @@ func New(repo repository.RunRepository, limiter repository.StartLimiter, opts Op
 }
 
 func (a *RunApplicationImpl) Start(ctx context.Context, userID string) (*entity.Run, error) {
+	return a.issue(ctx, userID, entity.ModeRanked, func() (string, error) {
+		seed, err := randomSeed()
+		if err != nil {
+			return "", fmt.Errorf("generate seed: %w", err)
+		}
+		return seed, nil
+	})
+}
+
+func (a *RunApplicationImpl) StartDream(ctx context.Context, userID, seed string) (*entity.Run, error) {
+	normalized, err := entity.NormalizeDreamSeed(seed)
+	if err != nil || normalized != seed {
+		return nil, fmt.Errorf("%w: invalid dream seed", application.ErrInvalidSeed)
+	}
+	return a.issue(ctx, userID, entity.ModeDream, func() (string, error) { return seed, nil })
+}
+
+// issue 限流后签发并保存一张票据;普通局与梦蝶局共用同一个开局频率计数。
+func (a *RunApplicationImpl) issue(ctx context.Context, userID, mode string, seedOf func() (string, error)) (*entity.Run, error) {
 	allowed, err := a.limiter.Allow(ctx, startKey+userID, a.opts.StartLimit, a.opts.StartWindow)
 	if err != nil {
 		return nil, fmt.Errorf("%w: start limiter: %w", application.ErrUnavailable, err)
@@ -65,9 +84,9 @@ func (a *RunApplicationImpl) Start(ctx context.Context, userID string) (*entity.
 		return nil, application.ErrTooManyRuns
 	}
 
-	seed, err := randomSeed()
+	seed, err := seedOf()
 	if err != nil {
-		return nil, fmt.Errorf("generate seed: %w", err)
+		return nil, err
 	}
 	id, err := randomID()
 	if err != nil {
@@ -77,6 +96,7 @@ func (a *RunApplicationImpl) Start(ctx context.Context, userID string) (*entity.
 	run := &entity.Run{
 		ID:          id,
 		UserID:      userID,
+		Mode:        mode,
 		Seed:        seed,
 		StartedAtMs: now.UnixMilli(),
 		ExpiresAtMs: now.Add(a.opts.TicketTTL).UnixMilli(),
@@ -98,23 +118,24 @@ func (a *RunApplicationImpl) PrecheckScore(ctx context.Context, userID, runID st
 	return nil
 }
 
-func (a *RunApplicationImpl) AuthorizeScore(ctx context.Context, userID, runID string, stage int64, fingerprint string) (string, error) {
+func (a *RunApplicationImpl) AuthorizeScore(ctx context.Context, userID, runID string, stage int64, fingerprint string) (*entity.Run, error) {
 	nowMs := a.now().UnixMilli()
 	run, err := a.checkRun(ctx, userID, runID, stage, nowMs)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	result, err := a.repo.ClaimSubmission(ctx, runID, fingerprint, nowMs)
 	if errors.Is(err, repository.ErrRunNotFound) {
-		return "", application.ErrRunNotFound
+		return nil, application.ErrRunNotFound
 	}
 	if err != nil {
-		return "", fmt.Errorf("%w: claim run: %w", application.ErrUnavailable, err)
+		return nil, fmt.Errorf("%w: claim run: %w", application.ErrUnavailable, err)
 	}
 	if result == repository.ClaimConflict {
-		return "", application.ErrRunConflict
+		return nil, application.ErrRunConflict
 	}
-	return run.Seed, nil
+	run.Mode = entity.NormalizeMode(run.Mode)
+	return run, nil
 }
 
 // checkRun 只读校验:票存在、属于该玩家、耗时不快于下限。

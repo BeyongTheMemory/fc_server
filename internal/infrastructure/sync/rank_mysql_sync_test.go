@@ -46,12 +46,16 @@ func newTestSyncer(t *testing.T) (*Syncer, *repository_impl.RankRedisStorage, *s
 	if err := syncer.ensureSchema(ctx); err != nil {
 		t.Skipf("mysql not reachable: %v", err)
 	}
-	if _, err := syncer.db.ExecContext(ctx, "DELETE FROM user_best_score"); err != nil {
-		t.Fatalf("clean table: %v", err)
+	for _, table := range boardTables {
+		if _, err := syncer.db.ExecContext(ctx, "DELETE FROM "+table.name); err != nil {
+			t.Fatalf("clean table: %v", err)
+		}
 	}
 
 	t.Cleanup(func() {
-		_, _ = syncer.db.ExecContext(context.Background(), "DELETE FROM user_best_score")
+		for _, table := range boardTables {
+			_, _ = syncer.db.ExecContext(context.Background(), "DELETE FROM "+table.name)
+		}
 		_ = syncer.db.Close()
 		_ = client.FlushDB(context.Background()).Err()
 		_ = client.Close()
@@ -147,7 +151,7 @@ func TestRebuildFromDB(t *testing.T) {
 	execUpsert(t, db, "u_now", "本周", vo.Score{Stage: 3, StageCultivation: "3", TotalCultivation: "3"}, time.Now().Unix())
 
 	result, err := syncer.RebuildFromDB(ctx)
-	if err != nil || result.Players != 2 || result.Weekly != 1 || result.Monthly != 1 {
+	if err != nil || result.Ranked.Players != 2 || result.Ranked.Weekly != 1 || result.Ranked.Monthly != 1 {
 		t.Fatalf("RebuildFromDB = %+v, %v; want 2 players, 1 weekly, 1 monthly", result, err)
 	}
 	if keys := storage.Client().Keys(ctx, "lb:w:*global").Val(); len(keys) != 1 {
@@ -177,7 +181,7 @@ func TestRebuildFromDBPaginatesByUserID(t *testing.T) {
 		execUpsert(t, db, id, id, vo.Score{Stage: int64(i + 1), StageCultivation: "1", TotalCultivation: "1"}, int64(1700000000+i))
 	}
 	result, err := syncer.RebuildFromDB(ctx)
-	if err != nil || result.Players != int64(len(ids)) {
+	if err != nil || result.Ranked.Players != int64(len(ids)) {
 		t.Fatalf("RebuildFromDB = %+v, %v; want %d players", result, err, len(ids))
 	}
 	for i, id := range ids {
@@ -226,5 +230,47 @@ func TestEnsureDatabase(t *testing.T) {
 	defer live.Close()
 	if err := live.EnsureDatabase(context.Background()); err != nil {
 		t.Errorf("EnsureDatabase on existing database: %v", err)
+	}
+}
+
+func TestDreamSyncAndRebuild(t *testing.T) {
+	syncer, storage, db := newTestSyncer(t)
+	ctx := context.Background()
+	seed := "梦蝶 000123-X " + strings.Repeat("蝶", 100) + "😀"
+	dream := vo.Score{Seed: seed, Stage: 12, StageCultivation: "9007199254740993", TotalCultivation: "19007199254740993"}
+	user := &vo.UserInfo{UserId: "u_d", UserName: "阿甘"}
+	if _, _, err := storage.UploadDreamBest(ctx, user, dream, "203.0.113.9"); err != nil {
+		t.Fatalf("dream upload: %v", err)
+	}
+	if _, _, err := storage.UploadBest(ctx, &vo.Location{Province: "浙江省"}, user, vo.Score{Stage: 3, StageCultivation: "1", TotalCultivation: "1"}, ""); err != nil {
+		t.Fatalf("ranked upload: %v", err)
+	}
+
+	syncer.syncRound(ctx)
+
+	var gotSeed, last string
+	var stage int64
+	if err := db.QueryRowContext(ctx, "SELECT seed, stage, stage_cultivation FROM user_dream_best_score WHERE user_id = 'u_d' AND status = 0").
+		Scan(&gotSeed, &stage, &last); err != nil || gotSeed != seed || stage != 12 || last != "9007199254740993" {
+		t.Fatalf("dream row = %q %d %s (%v)", gotSeed, stage, last, err)
+	}
+	if got, _, _ := readBest(t, db, "u_d"); got.Stage != 3 {
+		t.Errorf("ranked row = %+v, want stage 3 (independent of dream)", got)
+	}
+
+	// 清空 Redis 后从 MySQL 重建:两类榜单各自恢复
+	if err := storage.Client().FlushDB(ctx).Err(); err != nil {
+		t.Fatal(err)
+	}
+	result, err := syncer.RebuildFromDB(ctx)
+	if err != nil || result.Ranked.Players != 1 || result.Dream.Players != 1 {
+		t.Fatalf("RebuildFromDB = %+v, %v", result, err)
+	}
+	ub, ok, err := storage.GetUserBestIn(ctx, repository.BoardDream, "u_d")
+	if err != nil || !ok || ub.Score != dream || ub.Province != "" {
+		t.Errorf("rebuilt dream = (%+v, %v, %v)", ub, ok, err)
+	}
+	if ub, _, _ := storage.GetUserBest(ctx, "u_d"); ub == nil || ub.Score.Stage != 3 {
+		t.Errorf("rebuilt ranked = %+v", ub)
 	}
 }

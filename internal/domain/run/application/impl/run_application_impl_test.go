@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"fc_server/internal/domain/run/application"
+	"fc_server/internal/domain/run/entity"
 	"fc_server/internal/domain/run/runtest"
 )
 
@@ -161,5 +162,49 @@ func TestPrecheckScoreIsReadOnly(t *testing.T) {
 	f.runs.Err = errors.New("redis down")
 	if err := f.app.PrecheckScore(ctx, "wx_u", run.ID, 10, "fp-1"); !errors.Is(err, application.ErrUnavailable) {
 		t.Errorf("storage error = %v, want ErrUnavailable", err)
+	}
+}
+
+func TestStartDreamKeepsSeedAndSharesLimit(t *testing.T) {
+	f := newFixture(t, 0)
+	ctx := context.Background()
+	seed := "梦蝶 000123-X"
+	run, err := f.app.StartDream(ctx, "wx_u", seed)
+	if err != nil {
+		t.Fatalf("StartDream: %v", err)
+	}
+	if run.Mode != entity.ModeDream || run.Seed != seed || !regexp.MustCompile(`^[0-9a-f]{32}$`).MatchString(run.ID) ||
+		run.ExpiresAtMs <= run.StartedAtMs || f.runs.Data[run.ID].Mode != entity.ModeDream {
+		t.Fatalf("dream run = %+v", run)
+	}
+	if r, _ := f.app.Start(ctx, "wx_u"); r.Mode != entity.ModeRanked {
+		t.Errorf("ranked run mode = %q", r.Mode)
+	}
+	// 未规范化的种子不签发(processor 先规范化,这里兜底)
+	for _, bad := range []string{"", " x", "a\x01b"} {
+		if _, err := f.app.StartDream(ctx, "wx_v", bad); !errors.Is(err, application.ErrInvalidSeed) {
+			t.Errorf("StartDream(%q) err = %v", bad, err)
+		}
+	}
+	// 与普通局共用开局次数(上限 3)
+	if _, err := f.app.StartDream(ctx, "wx_u", seed); err != nil {
+		t.Fatalf("3rd start: %v", err)
+	}
+	if _, err := f.app.StartDream(ctx, "wx_u", seed); !errors.Is(err, application.ErrTooManyRuns) {
+		t.Errorf("4th start err = %v", err)
+	}
+}
+
+func TestAuthorizeScoreReturnsTicketMode(t *testing.T) {
+	f := newFixture(t, 0)
+	ctx := context.Background()
+	dream, _ := f.app.StartDream(ctx, "wx_u", "seed")
+	got, err := f.app.AuthorizeScore(ctx, "wx_u", dream.ID, 1, "fp")
+	if err != nil || !got.IsDream() || got.Seed != "seed" {
+		t.Fatalf("authorize dream = (%+v, %v)", got, err)
+	}
+	f.runs.Data["legacy"] = &entity.Run{ID: "legacy", UserID: "wx_u"}
+	if got, err := f.app.AuthorizeScore(ctx, "wx_u", "legacy", 1, "fp"); err != nil || got.IsDream() || got.Mode != entity.ModeRanked {
+		t.Fatalf("authorize legacy = (%+v, %v)", got, err)
 	}
 }

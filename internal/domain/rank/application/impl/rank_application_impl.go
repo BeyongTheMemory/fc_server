@@ -76,8 +76,12 @@ func (r *RankApplicationImpl) UploadScore(ctx context.Context, location *vo.Loca
 	return r.rankStorage.UploadBest(ctx, location, user, score, clientIP)
 }
 
+func (r *RankApplicationImpl) UploadDreamScore(ctx context.Context, user *vo.UserInfo, score vo.Score, clientIP string) (bool, vo.Score, error) {
+	return r.rankStorage.UploadDreamBest(ctx, user, score, clientIP)
+}
+
 func (r *RankApplicationImpl) GetRank(ctx context.Context, location *vo.Location, userId string, friendIds []string) (*entity.Leaderboards, error) {
-	refs := make([]repository.BoardRef, 0, 2*len(entity.Windows))
+	refs := make([]repository.BoardRef, 0, 3*len(entity.Windows))
 	for _, w := range entity.Windows {
 		refs = append(refs, repository.BoardRef{Window: w, Level: vo.Nation})
 	}
@@ -86,6 +90,10 @@ func (r *RankApplicationImpl) GetRank(ctx context.Context, location *vo.Location
 		return nil, err
 	}
 	refs = append(refs, regionRefs...)
+	// 冥榜:梦蝶局成绩的全服榜,不依赖地区与好友
+	for _, w := range entity.Windows {
+		refs = append(refs, repository.BoardRef{Board: repository.BoardDream, Window: w, Level: vo.Nation})
+	}
 
 	boards, err := r.rankStorage.GetBoards(ctx, refs, userId, r.rankLimit)
 	if err != nil {
@@ -95,9 +103,13 @@ func (r *RankApplicationImpl) GetRank(ctx context.Context, location *vo.Location
 		board.NormalizeOrder()
 	}
 	n := len(entity.Windows)
-	result := &entity.Leaderboards{Global: boards[:n]}
-	if len(boards) > n {
-		result.Region = boards[n:]
+	dreamAt := len(boards) - n
+	result := &entity.Leaderboards{Global: boards[:n], Dream: boards[dreamAt:]}
+	for _, board := range result.Dream {
+		board.Scope = entity.ScopeDream
+	}
+	if dreamAt > n {
+		result.Region = boards[n:dreamAt]
 	}
 	if friendIds != nil {
 		if result.Friend, err = r.friendBoards(ctx, userId, friendIds); err != nil {

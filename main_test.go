@@ -15,6 +15,8 @@ import (
 	"fc_server/internal/config"
 	achievementimpl "fc_server/internal/domain/achievement/application/impl"
 	achievemententity "fc_server/internal/domain/achievement/entity"
+	daofriendimpl "fc_server/internal/domain/daofriend/application/impl"
+	"fc_server/internal/domain/daofriend/daofriendtest"
 	personimpl "fc_server/internal/domain/person/application/impl"
 	"fc_server/internal/domain/person/entity"
 	personvo "fc_server/internal/domain/person/entity/vo"
@@ -44,6 +46,7 @@ const testAppID = "wx_app_test"
 
 type fakeRankStorage struct {
 	best      map[string]vo.Score
+	dreamBest map[string]vo.Score
 	names     map[string]string
 	ips       map[string]string
 	locs      map[string]vo.Location   // 每个玩家最近一次上报时服务端使用的地区
@@ -62,6 +65,17 @@ func (f *fakeRankStorage) UploadBest(_ context.Context, loc *vo.Location, user *
 		return false, cur, nil
 	}
 	f.best[user.UserId] = score
+	return true, score, nil
+}
+
+func (f *fakeRankStorage) UploadDreamBest(_ context.Context, user *vo.UserInfo, score vo.Score, _ string) (bool, vo.Score, error) {
+	if f.dreamBest == nil {
+		f.dreamBest = map[string]vo.Score{}
+	}
+	if cur, ok := f.dreamBest[user.UserId]; ok && cur.Compare(score) >= 0 {
+		return false, cur, nil
+	}
+	f.dreamBest[user.UserId] = score
 	return true, score, nil
 }
 
@@ -235,6 +249,8 @@ type harness struct {
 	achieved *fakeAchievements
 	stats    *fakeAchievementStats
 	runs     *runtest.Runs
+	invites  *daofriendtest.InviteCodes
+	daoPairs *daofriendtest.Relations
 	logs     *observer.ObservedLogs
 }
 
@@ -258,6 +274,8 @@ func setup(t *testing.T, cfg *config.Config) *harness {
 		achieved: &fakeAchievements{data: map[string]*achievemententity.Achievement{}},
 		stats:    &fakeAchievementStats{},
 		runs:     runtest.NewRuns(),
+		invites:  daofriendtest.NewInviteCodes(),
+		daoPairs: daofriendtest.NewRelations(),
 		logs:     logs,
 	}
 	h.wechat.OpenIDs["code-a"] = "openid-a"
@@ -272,6 +290,7 @@ func setup(t *testing.T, cfg *config.Config) *harness {
 	recordimpl.Init(h.records, h.history)
 	achievementimpl.Init(h.achieved, h.stats, nil)
 	runimpl.Init(h.runs, runtest.NewLimiter(), runimpl.Options{TicketTTL: time.Hour, StartLimit: 100, StartWindow: time.Hour})
+	daofriendimpl.Init(h.invites, h.daoPairs, daofriendtest.NewLimiter(), daofriendimpl.Options{BindLimit: 100, BindWindow: time.Hour})
 	processor.Init(100_000, false, "")
 	if cfg == nil {
 		cfg = &config.Config{}
@@ -494,6 +513,7 @@ func TestProtectedEndpointsRequireToken(t *testing.T) {
 		{http.MethodPost, "/upload_achievement", `{"achievement_id":"a"}`},
 		{http.MethodPost, "/achievement_stats", `{"achievement_ids":["a"]}`},
 		{http.MethodPost, "/runs/start", ""},
+		{http.MethodPost, "/runs/dream/start", `{"seed":"x"}`},
 		{http.MethodPost, "/location/resolve", resolveBody},
 		{http.MethodGet, "/users/me/location", ""},
 		{http.MethodPost, "/users/me/location/clear", ""},
@@ -846,6 +866,9 @@ func TestEndToEndWithRedis(t *testing.T) {
 	impl.Init(repository_impl.NewRankRedisStorage(client), 100, 1)
 	runimpl.Init(repository_impl.NewRunRedisStorage(client), repository_impl.NewRateLimiterRedis(client),
 		runimpl.Options{TicketTTL: time.Hour, StartLimit: 100, StartWindow: time.Hour})
+	daoFriendStorage := repository_impl.NewDaoFriendRedisStorage(client)
+	daofriendimpl.Init(daoFriendStorage, daoFriendStorage, repository_impl.NewRateLimiterRedis(client),
+		daofriendimpl.Options{BindLimit: 100, BindWindow: time.Hour})
 
 	tok, id := h.login(t, "code-a")
 	if n := client.Exists(ctx, "auth:session:"+tok).Val(); n != 0 {
@@ -1546,4 +1569,208 @@ func TestRunStartRateLimit(t *testing.T) {
 	}
 	w, env := h.do(t, http.MethodPost, "/runs/start", tok, "")
 	assertEnvelope(t, w, env, http.StatusTooManyRequests)
+}
+
+func TestDreamRunFlow(t *testing.T) {
+	h := setup(t, nil)
+	tok, id := h.login(t, "code-a")
+
+	// 无效种子 400,不签发票据
+	for _, body := range []string{`{}`, `{"seed":"   "}`, `{"seed":"a\u0001b"}`, `{"seed":123}`,
+		fmt.Sprintf(`{"seed":%q}`, strings.Repeat("蝶", 129))} {
+		w, env := h.do(t, http.MethodPost, "/runs/dream/start", tok, body)
+		assertEnvelope(t, w, env, http.StatusBadRequest)
+	}
+	if len(h.runs.Data) != 0 {
+		t.Fatalf("invalid seeds must not issue tickets: %d", len(h.runs.Data))
+	}
+
+	w, env := h.do(t, http.MethodPost, "/runs/dream/start", tok, `{"seed":"  梦蝶 000123-X  "}`)
+	assertEnvelope(t, w, env, http.StatusOK)
+	run := env["data"].(map[string]interface{})
+	runID, _ := run["run_id"].(string)
+	if run["mode"] != "dream" || run["seed"] != "梦蝶 000123-X" || len(runID) != 32 ||
+		run["expires_at_ms"].(float64) <= run["started_at_ms"].(float64) {
+		t.Fatalf("dream run = %v", run)
+	}
+	w, env = h.do(t, http.MethodPost, "/runs/start", tok, "")
+	assertEnvelope(t, w, env, http.StatusOK)
+	rankedID := env["data"].(map[string]interface{})["run_id"].(string)
+	if env["data"].(map[string]interface{})["mode"] != "ranked" {
+		t.Errorf("ranked run = %v", env["data"])
+	}
+
+	body := func(runID string, stage int) string {
+		return fmt.Sprintf(`{"run_id":%q,"stage":%d,"stage_cultivation":"9007199254740993","total_cultivation":"19007199254740993"}`, runID, stage)
+	}
+	w, env = h.do(t, http.MethodPost, "/upload_score", tok, body(runID, 12))
+	assertEnvelope(t, w, env, http.StatusOK)
+	d := env["data"].(map[string]interface{})
+	best, _ := d["best"].(map[string]interface{})
+	if d["ranked"] != true || d["leaderboard"] != "dream" || d["updated"] != true || best["stage_cultivation"] != "9007199254740993" {
+		t.Errorf("dream upload = %v", d)
+	}
+	if _, ok := h.rank.best[id]; ok {
+		t.Error("dream score must not reach the ranked board")
+	}
+	// 同成绩重传幂等,换成绩 409
+	w, env = h.do(t, http.MethodPost, "/upload_score", tok, body(runID, 12))
+	assertEnvelope(t, w, env, http.StatusOK)
+	if d := env["data"].(map[string]interface{}); d["updated"] != false || d["leaderboard"] != "dream" || d["best"] == nil {
+		t.Errorf("dream replay = %v", d)
+	}
+	w, env = h.do(t, http.MethodPost, "/upload_score", tok, body(runID, 13))
+	assertEnvelope(t, w, env, http.StatusConflict)
+
+	w, env = h.do(t, http.MethodPost, "/upload_score", tok, body(rankedID, 3))
+	assertEnvelope(t, w, env, http.StatusOK)
+	if d := env["data"].(map[string]interface{}); d["ranked"] != true || d["leaderboard"] != "global" {
+		t.Errorf("ranked upload = %v", d)
+	}
+	if h.rank.best[id].Stage != 3 || h.rank.dreamBest[id].Stage != 12 {
+		t.Errorf("ranked/dream best = %+v / %+v", h.rank.best[id], h.rank.dreamBest[id])
+	}
+
+	w, env = h.do(t, http.MethodPost, "/fetch_rank", tok, `{}`)
+	assertEnvelope(t, w, env, http.StatusOK)
+	dream, _ := env["data"].(map[string]interface{})["dream"].(map[string]interface{})
+	for _, win := range []string{"all", "month", "week"} {
+		b, _ := dream[win].(map[string]interface{})
+		if b["scope"] != "dream" || b["window"] != win {
+			t.Errorf("fetch_rank dream.%s = %v", win, b)
+		}
+	}
+}
+
+// loginInvite 登录并返回 (token, user_id, invite_code)。
+func (h *harness) loginInvite(t *testing.T, code string) (string, string, string) {
+	t.Helper()
+	w, env := h.do(t, http.MethodPost, "/auth/wechat", "", fmt.Sprintf(`{"code":%q}`, code))
+	assertEnvelope(t, w, env, http.StatusOK)
+	data := env["data"].(map[string]interface{})
+	user := data["user"].(map[string]interface{})
+	invite, _ := data["invite_code"].(string)
+	return data["token"].(string), user["user_id"].(string), invite
+}
+
+// bindStatus 调用 POST /dao_friends/bind,返回 data.status。
+func (h *harness) bindStatus(t *testing.T, token, inviteCode string) string {
+	t.Helper()
+	w, env := h.do(t, http.MethodPost, "/dao_friends/bind", token, fmt.Sprintf(`{"invite_code":%q}`, inviteCode))
+	assertEnvelope(t, w, env, http.StatusOK)
+	status, _ := env["data"].(map[string]interface{})["status"].(string)
+	return status
+}
+
+// specs/009 联调验收 1–5 的服务端部分。
+func daoFriendAcceptance(t *testing.T, h *harness) {
+	t.Helper()
+	h.wechat.OpenIDs["code-c"] = "openid-c"
+
+	// 1. A 登录两次返回相同邀请码,B 得到不同的码
+	tokA, _, inviteA := h.loginInvite(t, "code-a")
+	_, _, inviteA2 := h.loginInvite(t, "code-a2")
+	tokB, _, inviteB := h.loginInvite(t, "code-b")
+	if len(inviteA) != 22 || inviteA != inviteA2 {
+		t.Fatalf("A invite codes = %q, %q; want the same 22-char code", inviteA, inviteA2)
+	}
+	if inviteB == "" || inviteB == inviteA {
+		t.Fatalf("B invite code = %q (A %q)", inviteB, inviteA)
+	}
+
+	// 2/5. B 点 A 的卡片 → created;重试(响应丢失)→ already_bound;A 点 B 的卡片 → already_bound
+	if got := h.bindStatus(t, tokB, inviteA); got != "created" {
+		t.Errorf("B binds A = %q, want created", got)
+	}
+	if got := h.bindStatus(t, tokB, inviteA); got != "already_bound" {
+		t.Errorf("B retries = %q, want already_bound", got)
+	}
+	if got := h.bindStatus(t, tokA, inviteB); got != "already_bound" {
+		t.Errorf("A binds B = %q, want already_bound", got)
+	}
+
+	// 3. C 点同一张 A 的卡片 → created;C 点 B 自己发的新卡片 → created(绑定到 B)
+	tokC, _, _ := h.loginInvite(t, "code-c")
+	if got := h.bindStatus(t, tokC, inviteA); got != "created" {
+		t.Errorf("C binds A = %q, want created", got)
+	}
+	if got := h.bindStatus(t, tokC, inviteB); got != "created" {
+		t.Errorf("C binds B = %q, want created", got)
+	}
+
+	// 4. 打开自己的卡片 → self;格式正确但不存在 → invalid_invite(200);格式错误 → 400;无 token → 401
+	if got := h.bindStatus(t, tokA, inviteA); got != "self" {
+		t.Errorf("A binds self = %q, want self", got)
+	}
+	if got := h.bindStatus(t, tokA, "ZZZZZZZZZZZZZZZZZZZZZZ"); got != "invalid_invite" {
+		t.Errorf("unknown code = %q, want invalid_invite", got)
+	}
+	for _, body := range []string{`{"invite_code":"short"}`, `{"invite_code":"has space in the code!!"}`, `{}`, `not json`} {
+		w, env := h.do(t, http.MethodPost, "/dao_friends/bind", tokA, body)
+		assertEnvelope(t, w, env, http.StatusBadRequest)
+	}
+	w, env := h.do(t, http.MethodPost, "/dao_friends/bind", "", `{"invite_code":"`+inviteB+`"}`)
+	assertEnvelope(t, w, env, http.StatusUnauthorized)
+}
+
+func TestDaoFriendBindFlow(t *testing.T) {
+	h := setup(t, nil)
+	daoFriendAcceptance(t, h)
+	if n := h.daoPairs.Len(); n != 3 {
+		t.Errorf("relations = %d, want 3 (A-B, A-C, B-C)", n)
+	}
+}
+
+func TestDaoFriendErrors(t *testing.T) {
+	h := setup(t, nil)
+	tokA, _, inviteA := h.loginInvite(t, "code-a")
+	tokB, _, _ := h.loginInvite(t, "code-b")
+
+	// 存储不可用:绑定 503;登录取不到邀请码也是 503
+	h.daoPairs.Err = errors.New("redis down")
+	w, env := h.do(t, http.MethodPost, "/dao_friends/bind", tokB, `{"invite_code":"`+inviteA+`"}`)
+	assertEnvelope(t, w, env, http.StatusServiceUnavailable)
+	h.invites.Err = errors.New("redis down")
+	w, env = h.do(t, http.MethodPost, "/auth/wechat", "", `{"code":"code-a"}`)
+	assertEnvelope(t, w, env, http.StatusServiceUnavailable)
+
+	// 限流 → 429
+	h.invites.Err, h.daoPairs.Err = nil, nil
+	daofriendimpl.Init(h.invites, h.daoPairs, daofriendtest.NewLimiter(), daofriendimpl.Options{BindLimit: 1, BindWindow: time.Hour})
+	h.bindStatus(t, tokA, inviteA)
+	w, env = h.do(t, http.MethodPost, "/dao_friends/bind", tokA, `{"invite_code":"`+inviteA+`"}`)
+	assertEnvelope(t, w, env, http.StatusTooManyRequests)
+}
+
+// 集成测试:真实 Redis(DB 14)跑完整绑定流程,验证 Lua 脚本与双向写入;Redis 不可达时跳过。
+func TestDaoFriendBindFlowWithRedis(t *testing.T) {
+	client := redis.NewClient(&redis.Options{Addr: "127.0.0.1:6379", DB: 14})
+	ctx := context.Background()
+	if err := client.Ping(ctx).Err(); err != nil {
+		t.Skipf("redis not available: %v", err)
+	}
+	if err := client.FlushDB(ctx).Err(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = client.FlushDB(context.Background()).Err()
+		_ = client.Close()
+	})
+	h := setup(t, nil)
+	storage := repository_impl.NewDaoFriendRedisStorage(client)
+	daofriendimpl.Init(storage, storage, repository_impl.NewRateLimiterRedis(client),
+		daofriendimpl.Options{BindLimit: 100, BindWindow: time.Hour})
+	daoFriendAcceptance(t, h)
+
+	idA, idB := entity.PlayerID(testAppID, "openid-a"), entity.PlayerID(testAppID, "openid-b")
+	friendsA, err := storage.Friends(ctx, idA)
+	if err != nil || len(friendsA) != 2 {
+		t.Errorf("A friends = %v, %v; want B and C", friendsA, err)
+	}
+	if _, ok := friendsA[idB]; !ok {
+		t.Errorf("A friends %v missing B", friendsA)
+	}
+	if n := client.HLen(ctx, "dao_friend:pending").Val(); n != 3 {
+		t.Errorf("pending relations = %d, want 3", n)
+	}
 }

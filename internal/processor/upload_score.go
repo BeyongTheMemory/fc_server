@@ -13,7 +13,8 @@ import (
 	"fc_server/internal/processor/dto"
 )
 
-// UploadScore 为已认证玩家凭对局票上报一局成绩。请求带 profile 时先保存头像昵称
+// UploadScore 为已认证玩家凭对局票上报一局成绩。成绩进哪类榜单只由票据的 mode 决定:普通局进天榜/地榜/人榜,
+// 梦蝶局只进冥榜(请求里没有、也不接受 mode)。请求带 profile 时先保存头像昵称
 // (不合法或审核未通过则整体失败、不记分),否则沿用已保存的资料;榜单身份、昵称与地区都来自服务端。
 //
 // 带 profile 时的顺序(specs/007 REQ-004):格式校验 → 只读校验对局票 → 微信审核昵称 → 原子占票
@@ -39,11 +40,11 @@ func UploadScore(ctx context.Context, userID, clientIP string, request *dto.Uplo
 			return nil, err
 		}
 	}
-	seed, err := runs.AuthorizeScore(ctx, userID, request.RunId, score.Stage, fingerprint)
+	run, err := runs.AuthorizeScore(ctx, userID, request.RunId, score.Stage, fingerprint)
 	if err != nil {
 		return nil, err
 	}
-	score.Seed = seed
+	score.Seed = run.Seed
 	var player *entity.Person
 	if request.Profile != nil {
 		player, err = users.SaveReviewedProfile(ctx, userID, request.Profile.ToProfile())
@@ -54,11 +55,19 @@ func UploadScore(ctx context.Context, userID, clientIP string, request *dto.Uplo
 		return nil, err
 	}
 	user := &vo.UserInfo{UserId: player.ID, UserName: player.DisplayName()}
-	updated, best, err := impl.GetRankApplicationImpl().UploadScore(ctx, rankLocation(player), user, score, clientIP)
+	ranks := impl.GetRankApplicationImpl()
+	if run.IsDream() {
+		updated, best, err := ranks.UploadDreamScore(ctx, user, score, clientIP)
+		if err != nil {
+			return nil, err
+		}
+		return dto.NewUploadScoreResponse(dto.LeaderboardDream, updated, best), nil
+	}
+	updated, best, err := ranks.UploadScore(ctx, rankLocation(player), user, score, clientIP)
 	if err != nil {
 		return nil, err
 	}
-	return &dto.UploadScoreResponse{Updated: updated, Best: dto.NewScoreDto(best)}, nil
+	return dto.NewUploadScoreResponse(dto.LeaderboardGlobal, updated, best), nil
 }
 
 // rankLocation 玩家保存的省市(specs/004);没有地区时为零值,成绩只进天榜。

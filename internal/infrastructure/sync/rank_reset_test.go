@@ -30,6 +30,9 @@ func TestResetAllSoftDeletesAndStartsOver(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if _, _, err := storage.UploadDreamBest(ctx, &vo.UserInfo{UserId: "u_1"}, high, ""); err != nil {
+		t.Fatal(err)
+	}
 	syncer.syncRound(ctx)
 
 	resetter := NewRankResetter(syncer, storage)
@@ -38,7 +41,8 @@ func TestResetAllSoftDeletesAndStartsOver(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResetAll: %v", err)
 	}
-	if !result.MySQLEnabled || result.MySQLSoftDeleted != 2 || result.RedisKeysDeleted == 0 || result.ResetAtMs != 1793900000123 {
+	if !result.MySQLEnabled || result.MySQLSoftDeleted != 2 || result.MySQLDreamSoftDeleted != 1 ||
+		result.RedisKeysDeleted == 0 || result.ResetAtMs != 1793900000123 {
 		t.Errorf("result = %+v", result)
 	}
 	if keys := storage.Client().Keys(ctx, "lb:*").Val(); len(keys) != 0 {
@@ -56,7 +60,7 @@ func TestResetAllSoftDeletesAndStartsOver(t *testing.T) {
 	}
 
 	// 重建不会把清掉的成绩恢复回来
-	if r, err := syncer.RebuildFromDB(ctx); err != nil || r.Players != 0 {
+	if r, err := syncer.RebuildFromDB(ctx); err != nil || r.Ranked.Players != 0 || r.Dream.Players != 0 {
 		t.Errorf("RebuildFromDB after reset = %+v, %v; want 0 players", r, err)
 	}
 
@@ -111,7 +115,7 @@ func TestSyncBatchSpanningResetIsNotCommitted(t *testing.T) {
 		t.Fatal("lock")
 	}
 	_ = storage.ReleaseResetLock(ctx, "tok")
-	if err := syncer.upsertBatch(ctx, ids, gen); !errors.Is(err, errResetDuringSync) {
+	if err := syncer.upsertBatch(ctx, boardTables[0], ids, gen); !errors.Is(err, errResetDuringSync) {
 		t.Fatalf("upsertBatch = %v, want errResetDuringSync", err)
 	}
 	if n := countRows(t, db, "user_id = 'u_old'"); n != 0 {

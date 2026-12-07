@@ -2,13 +2,16 @@ package processor
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"fc_server/internal/domain/person/application"
 	personvo "fc_server/internal/domain/person/entity/vo"
 	"fc_server/internal/domain/rank/entity"
 	"fc_server/internal/domain/rank/entity/vo"
+	"fc_server/internal/processor/dto"
 )
 
 func score(stage int64) vo.Score {
@@ -195,10 +198,33 @@ func TestFetchRankHiddenReturnsNoBoards(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
-	if !resp.Hidden || resp.Global != nil || resp.Region != nil || resp.Friend != nil {
+	if !resp.Hidden || resp.Global != nil || resp.Region != nil || resp.Friend != nil || resp.Dream != nil {
 		t.Errorf("hidden response = %+v, want hidden with no boards", resp)
 	}
 	if fake.gotUserId != "" {
 		t.Error("hidden leaderboard must not query the boards")
+	}
+}
+
+func TestFetchRankIncludesDreamBoards(t *testing.T) {
+	fake := &fakeStorage{}
+	initRank(fake)
+	setupPlayers(t)
+	resp, err := FetchRankList(context.Background(), testUserID)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	d := resp.Dream
+	if d == nil || d.All == nil || d.Month == nil || d.Week == nil {
+		t.Fatalf("dream = %+v", d)
+	}
+	for _, b := range []*dto.RankResultDto{d.All, d.Month, d.Week} {
+		if b.Scope != "dream" || b.SelfRank != 0 || b.SelfScore != nil || b.ScoreMetaList == nil || len(b.ScoreMetaList) != 0 {
+			t.Errorf("empty dream board = %+v", b)
+		}
+	}
+	raw, _ := json.Marshal(resp)
+	if !strings.Contains(string(raw), `"dream":{"all":{"scope":"dream","address":"","address_level":0,"window":"all","self_rank":0,"self_score":null,"score_meta_list":[]}`) {
+		t.Errorf("dream JSON = %s", raw)
 	}
 }

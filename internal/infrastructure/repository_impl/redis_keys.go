@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"fc_server/internal/domain/rank/entity/vo"
+	"fc_server/internal/domain/rank/repository"
 )
 
 // Redis key 方案(排行榜):
@@ -16,7 +17,13 @@ import (
 //	周榜:         lb:w:{YYYY-Www}:prov:{省} ...(ISO 周,周一起,Asia/Shanghai)
 //	月榜:         lb:m:{YYYY-MM}:prov:{省} ...(自然月)
 //	元数据:       lb:user:{id}(总)/ lb:wuser:{id}(周)/ lb:muser:{id}(月)
-//	脏数据集:     lb:dirty(仅总榜同步 MySQL)
+//	脏数据集:     lb:dirty(普通榜总榜待同步 MySQL user_best_score)
+//
+//	冥榜(梦蝶局,只有全国一级):
+//	榜单:         lb:dream:global / lb:dream:w:{YYYY-Www}:global / lb:dream:m:{YYYY-MM}:global
+//	元数据:       lb:dream:user:{id} / lb:dream:wuser:{id} / lb:dream:muser:{id}
+//	脏数据集:     lb:dream:dirty(冥榜总榜待同步 MySQL user_dream_best_score)
+//	冥榜都在 lb: 前缀下,管理员清榜时一并删除。
 //
 // 榜单 ZSET 中所有成员的 score 都是 0,排序完全由成员字符串决定(见 encodeMember):
 // Redis 对同分成员按字节序排列,ZREVRANGE / ZREVRANK 因此按成绩降序。
@@ -29,6 +36,8 @@ const (
 	baseAll       = "lb:"
 	keyPrefixUser = "lb:user:"
 	keyDirtySet   = "lb:dirty"
+	baseDream     = "lb:dream:"
+	keyDreamDirty = "lb:dream:dirty"
 	pathSep       = "|"
 
 	weekTTLSeconds  = 14 * 24 * 3600
@@ -126,8 +135,33 @@ func monthWindowId(t time.Time) string {
 	return t.In(cnZone).Format("2006-01")
 }
 
-func weekBase(win string) string  { return baseAll + "w:" + win + ":" }
-func monthBase(win string) string { return baseAll + "m:" + win + ":" }
+// boardNamespace 一类榜单(普通榜 / 冥榜)的 key 前缀与待同步 MySQL 的脏集;
+// 两类各有一套榜单、元数据与脏集,成绩互不影响。
+type boardNamespace struct {
+	base     string
+	dirtyKey string
+}
+
+var (
+	rankedNS = boardNamespace{base: baseAll, dirtyKey: keyDirtySet}
+	dreamNS  = boardNamespace{base: baseDream, dirtyKey: keyDreamDirty}
+)
+
+func namespaceOf(board repository.Board) boardNamespace {
+	if board == repository.BoardDream {
+		return dreamNS
+	}
+	return rankedNS
+}
+
+func (ns boardNamespace) weekBase(win string) string  { return ns.base + "w:" + win + ":" }
+func (ns boardNamespace) monthBase(win string) string { return ns.base + "m:" + win + ":" }
+func (ns boardNamespace) userKey(id string) string    { return ns.base + "user:" + id }
+func (ns boardNamespace) wUserKey(id string) string   { return ns.base + "wuser:" + id }
+func (ns boardNamespace) mUserKey(id string) string   { return ns.base + "muser:" + id }
+
+func weekBase(win string) string  { return rankedNS.weekBase(win) }
+func monthBase(win string) string { return rankedNS.monthBase(win) }
 
 func globalKeyIn(base string) string { return base + "global" }
 

@@ -33,7 +33,9 @@ import (
 //   - run_id 必填,来自本局开局时的 POST /runs/start;只能由领票的玩家使用,过期或不存在返回 400。
 //   - 每局只能提交一份成绩:同一份成绩重试返回 200(updated=false,best 为当前最好成绩),
 //     同一局提交不同成绩返回 409。
-//   - 梦蝶局(玩家自定义种子)不计排名,没有对局票,不要调用本接口。
+//   - 成绩归属(普通榜/冥榜)只由 run_id 对应票据的 mode 决定,请求里不传 mode:
+//     POST /runs/start 的票进天榜/地榜/人榜,POST /runs/dream/start 的票只进冥榜。
+//     没有对局票的离线局(含离线梦蝶局)不要调用本接口。
 //   - 服务端可配置每关最短耗时(MIN_SECONDS_PER_STAGE),快于此返回 400。
 //
 // 客户端要求:
@@ -87,10 +89,29 @@ func (r *UploadScoreRequest) ToScore() vo.Score {
 	return r.score
 }
 
-// UploadScoreResponse updated 表示本局刷新了历史最好成绩;best 为当前历史最好成绩。
+// 成绩写入的榜单类别(UploadScoreResponse.Leaderboard)。
+const (
+	LeaderboardGlobal = "global" // 普通局:天榜/地榜/人榜
+	LeaderboardDream  = "dream"  // 梦蝶局:冥榜
+)
+
+// UploadScoreResponse ranked 恒为 true(成绩已按票据计入榜单);leaderboard 为成绩所属榜单类别。
+// updated 表示本局刷新了该类榜单的总榜最好成绩;best 为该类榜单的总榜最好成绩
+// (梦蝶局为冥榜最好成绩,不是普通榜最好成绩)。
+//
+//	普通局 {"ranked":true,"leaderboard":"global","updated":true,"best":{...}}
+//	梦蝶局 {"ranked":true,"leaderboard":"dream","updated":false,"best":{...}}
+//
+// 客户端要求:梦蝶局补传须核对 leaderboard 为 "dream" 再认定成功;旧客户端可忽略新增字段。
 type UploadScoreResponse struct {
-	Updated bool      `json:"updated"`
-	Best    *ScoreDto `json:"best"`
+	Ranked      bool      `json:"ranked"`
+	Leaderboard string    `json:"leaderboard"`
+	Updated     bool      `json:"updated"`
+	Best        *ScoreDto `json:"best"`
+}
+
+func NewUploadScoreResponse(leaderboard string, updated bool, best vo.Score) *UploadScoreResponse {
+	return &UploadScoreResponse{Ranked: true, Leaderboard: leaderboard, Updated: updated, Best: NewScoreDto(best)}
 }
 
 // ScoreDto 一局成绩。修为为规范化的十进制字符串(见 UploadScoreRequest 的数值协议)。

@@ -37,6 +37,16 @@ type fakeStorage struct {
 	gotUserId     string
 	gotRefs       []repository.BoardRef
 	gotIP         string
+	dreamCalls    int
+	dreamUpdated  bool
+	dreamBest     vo.Score
+	gotDreamScore vo.Score
+}
+
+func (f *fakeStorage) UploadDreamBest(_ context.Context, user *vo.UserInfo, score vo.Score, clientIP string) (bool, vo.Score, error) {
+	f.dreamCalls++
+	f.gotUser, f.gotDreamScore, f.gotIP = user, score, clientIP
+	return f.dreamUpdated, f.dreamBest, f.uploadErr
 }
 
 func (f *fakeStorage) UploadBest(_ context.Context, loc *vo.Location, user *vo.UserInfo, score vo.Score, clientIP string) (bool, vo.Score, error) {
@@ -402,5 +412,39 @@ func TestUploadScoreRunTicketRules(t *testing.T) {
 	missing.RunId = ""
 	if _, err := UploadScore(ctx, testUserID, "203.0.113.9", missing); !errors.Is(err, ErrInvalidParam) {
 		t.Errorf("missing run_id err = %v", err)
+	}
+}
+
+func TestUploadScoreRoutesByTicketMode(t *testing.T) {
+	dreamBest := vo.Score{Seed: "梦蝶 1", Stage: 12, StageCultivation: "9007199254740993", TotalCultivation: "19007199254740993"}
+	fake := &fakeStorage{uploadUpdated: true, uploadBest: vo.Score{Stage: 40, StageCultivation: "1", TotalCultivation: "1"},
+		dreamUpdated: false, dreamBest: dreamBest}
+	initRank(fake)
+	setupPlayers(t)
+	ctx := context.Background()
+
+	// 梦蝶票据:只进冥榜,返回冥榜最佳
+	req := validUploadReq()
+	testRuns.Data[req.RunId].Mode = runentity.ModeDream
+	testRuns.Data[req.RunId].Seed = "梦蝶 1"
+	resp, err := UploadScore(ctx, testUserID, "203.0.113.9", req)
+	if err != nil {
+		t.Fatalf("dream upload: %v", err)
+	}
+	if !resp.Ranked || resp.Leaderboard != dto.LeaderboardDream || resp.Updated || resp.Best == nil ||
+		resp.Best.Stage != 12 || resp.Best.StageCultivation != "9007199254740993" {
+		t.Errorf("dream resp = %+v best %+v", resp, resp.Best)
+	}
+	if fake.dreamCalls != 1 || fake.gotLocation != nil || fake.gotDreamScore.Seed != "梦蝶 1" || fake.gotIP != "203.0.113.9" {
+		t.Errorf("dream storage call = %d loc %+v score %+v", fake.dreamCalls, fake.gotLocation, fake.gotDreamScore)
+	}
+
+	// 普通票据(含无 mode 的旧票据):只进普通榜
+	resp, err = UploadScore(ctx, testUserID, "203.0.113.9", validUploadReq())
+	if err != nil || !resp.Ranked || resp.Leaderboard != dto.LeaderboardGlobal || !resp.Updated || resp.Best.Stage != 40 {
+		t.Fatalf("ranked resp = %+v, %v", resp, err)
+	}
+	if fake.dreamCalls != 1 || fake.gotLocation == nil {
+		t.Errorf("ranked upload went to dream board: %d", fake.dreamCalls)
 	}
 }

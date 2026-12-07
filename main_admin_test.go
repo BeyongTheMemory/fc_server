@@ -124,7 +124,7 @@ func TestAdminRankResetAlreadyRunning(t *testing.T) {
 func TestAdminRankRebuild(t *testing.T) {
 	today := todayCN(t)
 	h, _ := setupAdmin(t, today, adminTestPassword)
-	rb := &fakeRebuilder{result: &rankentity.RebuildResult{Players: 120, Weekly: 9, Monthly: 31}}
+	rb := &fakeRebuilder{result: &rankentity.RebuildResult{Ranked: rankentity.RebuildCounts{Players: 120, Weekly: 9, Monthly: 31}, Dream: rankentity.RebuildCounts{Players: 5, Weekly: 2, Monthly: 3}}}
 	impl.InitRebuilder(rb)
 
 	w, env := h.do(t, http.MethodPost, "/admin/rank/rebuild", "", "",
@@ -133,7 +133,8 @@ func TestAdminRankRebuild(t *testing.T) {
 		t.Fatalf("status = %d calls = %d body = %s", w.Code, rb.calls, w.Body.String())
 	}
 	data := env["data"].(map[string]interface{})
-	if data["players_restored"].(float64) != 120 || data["weekly_restored"].(float64) != 9 || data["monthly_restored"].(float64) != 31 {
+	if data["players_restored"].(float64) != 120 || data["weekly_restored"].(float64) != 9 || data["monthly_restored"].(float64) != 31 ||
+		data["dream_players_restored"].(float64) != 5 || data["dream_weekly_restored"].(float64) != 2 || data["dream_monthly_restored"].(float64) != 3 {
 		t.Errorf("data = %v", data)
 	}
 

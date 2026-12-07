@@ -6,6 +6,7 @@ import (
 
 	"fc_server/internal/config"
 	achievementimpl "fc_server/internal/domain/achievement/application/impl"
+	daofriendimpl "fc_server/internal/domain/daofriend/application/impl"
 	personimpl "fc_server/internal/domain/person/application/impl"
 	"fc_server/internal/domain/person/provider"
 	"fc_server/internal/domain/rank/application/impl"
@@ -29,6 +30,7 @@ type App struct {
 	PlayerSyncer      *ranksync.PlayerSyncer
 	GameRecordSyncer  *ranksync.GameRecordSyncer
 	AchievementSyncer *ranksync.AchievementSyncer
+	DaoFriendSyncer   *ranksync.DaoFriendSyncer
 }
 
 func Init(cfg *config.Config) *App {
@@ -104,6 +106,11 @@ func Init(cfg *config.Config) *App {
 		},
 	)
 
+	// 道友关系(specs/009):每个玩家每小时最多调用 60 次绑定,足够覆盖正常点卡片与重试。
+	daoFriendStorage := repository_impl.NewDaoFriendRedisStorage(redisClient)
+	daofriendimpl.Init(daoFriendStorage, daoFriendStorage, repository_impl.NewRateLimiterRedis(redisClient),
+		daofriendimpl.Options{BindLimit: 60, BindWindow: time.Hour})
+
 	gameRecordQueue := repository_impl.NewGameRecordRedisQueue(redisClient, cfg.GameRecordQueueMax)
 	gameHistoryStorage := repository_impl.NewGameHistoryRedisStorage(redisClient, cfg.GameRecordQueueMax)
 	recordimpl.Init(gameRecordQueue, gameHistoryStorage)
@@ -125,6 +132,7 @@ func Init(cfg *config.Config) *App {
 	playerSyncer := ranksync.NewPlayerSyncer(syncer.DB(), playerStorage, cfg.RankSyncInterval)
 	gameRecordSyncer := ranksync.NewGameRecordSyncer(syncer.DB(), gameRecordQueue, gameHistoryStorage, cfg.RankSyncInterval)
 	achievementSyncer := ranksync.NewAchievementSyncer(syncer.DB(), achievementStorage, cfg.RankSyncInterval)
+	daoFriendSyncer := ranksync.NewDaoFriendSyncer(syncer.DB(), daoFriendStorage, cfg.RankSyncInterval)
 
 	ensureCtx, cancelEnsure := context.WithTimeout(context.Background(), 10*time.Second)
 	if err := syncer.EnsureDatabase(ensureCtx); err != nil {
@@ -138,8 +146,10 @@ func Init(cfg *config.Config) *App {
 		if err != nil {
 			panic("Failed to rebuild rank from MySQL: " + err.Error())
 		}
-		util.Logger().Info("rank rebuilt from MySQL", zap.Int64("players", result.Players),
-			zap.Int64("weekly", result.Weekly), zap.Int64("monthly", result.Monthly))
+		util.Logger().Info("rank rebuilt from MySQL", zap.Int64("players", result.Ranked.Players),
+			zap.Int64("weekly", result.Ranked.Weekly), zap.Int64("monthly", result.Ranked.Monthly),
+			zap.Int64("dream_players", result.Dream.Players), zap.Int64("dream_weekly", result.Dream.Weekly),
+			zap.Int64("dream_monthly", result.Dream.Monthly))
 	}
 	if cfg.RebuildPlayerFromDB {
 		count, err := playerSyncer.RebuildFromDB(context.Background())
@@ -147,6 +157,13 @@ func Init(cfg *config.Config) *App {
 			panic("Failed to rebuild player profiles from MySQL: " + err.Error())
 		}
 		util.Logger().Info("player profiles rebuilt from MySQL", zap.Int("players", count))
+		// 邀请码属于账号身份:与玩家资料一起恢复,否则老玩家重新登录会拿到新码,已发出的卡片失效。
+		invites, relations, err := daoFriendSyncer.RebuildFromDB(context.Background())
+		if err != nil {
+			panic("Failed to rebuild invite codes and dao friends from MySQL: " + err.Error())
+		}
+		util.Logger().Info("invite codes and dao friends rebuilt from MySQL",
+			zap.Int("invite_codes", invites), zap.Int("relations", relations))
 	}
 	if cfg.RebuildGameHistoryFromDB {
 		count, err := gameRecordSyncer.RebuildHistoryFromDB(context.Background())
@@ -159,12 +176,17 @@ func Init(cfg *config.Config) *App {
 	playerSyncer.Start()
 	gameRecordSyncer.Start()
 	achievementSyncer.Start()
+	daoFriendSyncer.Start()
 
-	return &App{Syncer: syncer, PlayerSyncer: playerSyncer, GameRecordSyncer: gameRecordSyncer, AchievementSyncer: achievementSyncer}
+	return &App{Syncer: syncer, PlayerSyncer: playerSyncer, GameRecordSyncer: gameRecordSyncer,
+		AchievementSyncer: achievementSyncer, DaoFriendSyncer: daoFriendSyncer}
 }
 
 // Shutdown 按依赖逆序释放组件:先停各同步器(各自最后 flush 一轮),再关闭共享的数据库连接。
 func (a *App) Shutdown() {
+	if a.DaoFriendSyncer != nil {
+		a.DaoFriendSyncer.Stop()
+	}
 	if a.AchievementSyncer != nil {
 		a.AchievementSyncer.Stop()
 	}

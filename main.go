@@ -239,6 +239,27 @@ func newRouter(cfg *config.Config) *gin.Engine {
 		handleSuccess(c, resp)
 	})
 
+	// POST /dao_friends/bind:玩家点开带邀请码的分享卡片并登录后,用分享人的邀请码建立双向道友关系
+	// (dto.DaoFriendBindRequest / dto.DaoFriendBindResponse,specs/009)。接收人身份只来自 token;
+	// created / already_bound / self / invalid_invite 都是 200,格式错误的码 400,限流 429。
+	// 与人榜的微信好友列表(/friends/sync)无关,也不发道具。
+	r.POST("/dao_friends/bind", middleware.NoStore(), requireAuth, func(c *gin.Context) {
+		id, ok := identity(c)
+		if !ok {
+			return
+		}
+		request := &dto.DaoFriendBindRequest{}
+		if !bindJSON(c, request) {
+			return
+		}
+		resp, err := processor.BindDaoFriend(c.Request.Context(), id.UserID, request)
+		if err != nil {
+			handleError(c, err)
+			return
+		}
+		handleSuccess(c, resp)
+	})
+
 	// POST /fetch_rank:天榜(全国)、地榜(玩家保存的城市/省份)、人榜(好友),各含总/月/周三个窗口,
 	// 成员带当前昵称与 avatar_url(dto.FetchRankListResponse / dto.ScoreMetaDto)。请求体被忽略。
 	r.POST("/fetch_rank", requireAuth, func(c *gin.Context) {
@@ -255,13 +276,33 @@ func newRouter(cfg *config.Config) *gin.Engine {
 	})
 
 	// POST /runs/start:开一局普通局时领取对局票(种子由服务端下发),结束时凭 run_id 上报成绩
-	// (dto.StartRunResponse)。梦蝶局不领票、不上报。
+	// (dto.StartRunResponse,mode 为 "ranked")。梦蝶局改用 /runs/dream/start。
 	r.POST("/runs/start", requireAuth, func(c *gin.Context) {
 		id, ok := identity(c)
 		if !ok {
 			return
 		}
 		resp, err := processor.StartRun(c.Request.Context(), id.UserID)
+		if err != nil {
+			handleError(c, err)
+			return
+		}
+		handleSuccess(c, resp)
+	})
+
+	// POST /runs/dream/start:从化蝶/庄周梦蝶入口开梦蝶局时领取 mode=dream 的对局票,种子为玩家输入
+	// (dto.StartDreamRunRequest / dto.StartRunResponse)。该局成绩凭 run_id 上报后只进冥榜;
+	// 认证、限流与有效期同 /runs/start。独立路由,避免旧服务忽略参数后签发普通局票据。
+	r.POST("/runs/dream/start", requireAuth, func(c *gin.Context) {
+		id, ok := identity(c)
+		if !ok {
+			return
+		}
+		request := &dto.StartDreamRunRequest{}
+		if !bindJSON(c, request) {
+			return
+		}
+		resp, err := processor.StartDreamRun(c.Request.Context(), id.UserID, request)
 		if err != nil {
 			handleError(c, err)
 			return

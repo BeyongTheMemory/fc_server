@@ -29,6 +29,28 @@ CREATE TABLE IF NOT EXISTS user_best_score (
   KEY idx_status_user (status, user_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- 冥榜(梦蝶局)最好成绩:规则同 user_best_score,没有地区;seed 为玩家输入的种子(utf8mb4_bin 原样保存)
+CREATE TABLE IF NOT EXISTS user_dream_best_score (
+  id                BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  user_id           VARCHAR(64)  NOT NULL,
+  user_name         VARCHAR(64)  NOT NULL DEFAULT '',
+  stage             BIGINT       NOT NULL,
+  stage_cultivation VARCHAR(4096) CHARACTER SET ascii NOT NULL,
+  total_cultivation VARCHAR(4096) CHARACTER SET ascii NOT NULL,
+  score_key         VARCHAR(8210) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  achieved_at       BIGINT       NOT NULL,
+  seed              VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT '' COMMENT '梦蝶种子(玩家输入,原样保存)',
+  client_ip         VARCHAR(45)  NOT NULL DEFAULT '',
+  updated_at        TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP
+                                 ON UPDATE CURRENT_TIMESTAMP,
+  status            TINYINT      NOT NULL DEFAULT 0 COMMENT '0 正常 1 已删除(清榜软删除)',
+  updated_at_ms     BIGINT       NOT NULL DEFAULT 0 COMMENT '最近一次写入或状态变更时刻(Unix 毫秒)',
+  active_user_id    VARCHAR(64)  AS (IF(status = 0, user_id, NULL)) STORED COMMENT '仅正常行非空,用于每人一行当前成绩的唯一约束',
+  PRIMARY KEY (id),
+  UNIQUE KEY uk_active_user (active_user_id),
+  KEY idx_status_user (status, user_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 -- 玩家资料(微信身份、昵称头像、服务端解析的省市;不保存坐标)
 CREATE TABLE IF NOT EXISTS player_profile (
   user_id       VARCHAR(64)   NOT NULL,
@@ -83,4 +105,25 @@ CREATE TABLE IF NOT EXISTS player_achievement (
   PRIMARY KEY (id),
   UNIQUE KEY uk_user_achievement (user_id, achievement_id),
   KEY idx_achievement (achievement_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+-- 玩家邀请码:每个玩家一个(主键 user_id),每个码只属于一个玩家(uk_invite_code,ascii_bin 区分大小写)
+CREATE TABLE IF NOT EXISTS player_invite_code (
+  user_id       VARCHAR(64) NOT NULL,
+  invite_code   VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  created_at_ms BIGINT      NOT NULL,
+  PRIMARY KEY (user_id),
+  UNIQUE KEY uk_invite_code (invite_code)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+-- 道友关系:每对玩家一行,(user_id_low, user_id_high) 为按字节序排序后的两个 user_id;inviter_user_id 为分享卡片的一方
+CREATE TABLE IF NOT EXISTS dao_friend (
+  id              BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  user_id_low     VARCHAR(64)     NOT NULL,
+  user_id_high    VARCHAR(64)     NOT NULL,
+  inviter_user_id VARCHAR(64)     NOT NULL,
+  created_at_ms   BIGINT          NOT NULL,
+  PRIMARY KEY (id),
+  UNIQUE KEY uk_pair (user_id_low, user_id_high),
+  KEY idx_high (user_id_high)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;

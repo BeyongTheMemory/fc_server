@@ -257,7 +257,7 @@ func TestEqualScoreEarlierAchieverRanksFirst(t *testing.T) {
 		id string
 		at int64
 	}{{"u_late", 2000}, {"u_early", 1000}} {
-		if _, _, err := s.uploadBest(ctx, locFull, &vo.UserInfo{UserId: u.id}, sc(5, 5, 5), "", u.at, "", "", false, ""); err != nil {
+		if _, _, err := s.uploadBest(ctx, rankedNS, locFull, &vo.UserInfo{UserId: u.id}, sc(5, 5, 5), "", u.at, "", "", false, ""); err != nil {
 			t.Fatalf("uploadBest: %v", err)
 		}
 	}
@@ -319,7 +319,7 @@ func TestGetMemberBests(t *testing.T) {
 	mustUpload(t, s, locFull, &vo.UserInfo{UserId: "u_1", UserName: "one"}, sc(3, 2, 1))
 	mustUpload(t, s, locFull, &vo.UserInfo{UserId: "u_2", UserName: "two"}, sc(4, 0, 0))
 	// u_old 只有很久以前那一周的成绩
-	if _, _, err := s.uploadBest(ctx, locFull, &vo.UserInfo{UserId: "u_old"}, sc(9, 9, 9), "", 1_600_000_000, "2020-W01", "2020-01", false, ""); err != nil {
+	if _, _, err := s.uploadBest(ctx, rankedNS, locFull, &vo.UserInfo{UserId: "u_old"}, sc(9, 9, 9), "", 1_600_000_000, "2020-W01", "2020-01", false, ""); err != nil {
 		t.Fatalf("seed old window: %v", err)
 	}
 
@@ -513,7 +513,7 @@ func TestWindowBestIndependentOfAllTime(t *testing.T) {
 	ctx := context.Background()
 	up := func(score vo.Score, wWin string) bool {
 		t.Helper()
-		updated, _, err := s.uploadBest(ctx, locFull, userA, score, "", 1700000000, wWin, "2026-01", true, "")
+		updated, _, err := s.uploadBest(ctx, rankedNS, locFull, userA, score, "", 1700000000, wWin, "2026-01", true, "")
 		if err != nil {
 			t.Fatalf("uploadBest: %v", err)
 		}
@@ -552,10 +552,10 @@ func TestWindowRegionMoveCleansSameWindow(t *testing.T) {
 	s := newTestStorage(t)
 	ctx := context.Background()
 	locB := &vo.Location{Province: "上海市", City: "上海市"}
-	if _, _, err := s.uploadBest(ctx, locFull, userA, sc(1, 0, 0), "", 1700000000, "2026-W01", "2026-01", true, ""); err != nil {
+	if _, _, err := s.uploadBest(ctx, rankedNS, locFull, userA, sc(1, 0, 0), "", 1700000000, "2026-W01", "2026-01", true, ""); err != nil {
 		t.Fatalf("uploadBest: %v", err)
 	}
-	if _, _, err := s.uploadBest(ctx, locB, userA, sc(2, 0, 0), "", 1700000100, "2026-W01", "2026-01", true, ""); err != nil {
+	if _, _, err := s.uploadBest(ctx, rankedNS, locB, userA, sc(2, 0, 0), "", 1700000100, "2026-W01", "2026-01", true, ""); err != nil {
 		t.Fatalf("uploadBest: %v", err)
 	}
 	if ids := membersOf(t, s, "lb:w:2026-W01:prov:浙江省"); len(ids) != 0 {
@@ -566,5 +566,106 @@ func TestWindowRegionMoveCleansSameWindow(t *testing.T) {
 	}
 	if n := s.Client().ZCard(ctx, "lb:w:2026-W01:global").Val(); n != 1 {
 		t.Errorf("week global card = %d, want 1", n)
+	}
+}
+
+func dreamRefs() []repository.BoardRef {
+	refs := make([]repository.BoardRef, 0, 3)
+	for _, w := range entity.Windows {
+		refs = append(refs, repository.BoardRef{Board: repository.BoardDream, Window: w, Level: vo.Nation})
+	}
+	return refs
+}
+
+func TestDreamBoardIsIndependentOfRankedBoards(t *testing.T) {
+	s := newTestStorage(t)
+	ctx := context.Background()
+	seed := "梦蝶 000123-X"
+	huge := big(12, "9007199254740993", "19007199254740993")
+	huge.Seed = seed
+
+	// 普通榜成绩更高,冥榜成绩独立比较
+	mustUpload(t, s, locFull, userA, sc(50, 1, 1))
+	updated, best, err := s.UploadDreamBest(ctx, userA, huge, "203.0.113.9")
+	if err != nil || !updated || best != huge {
+		t.Fatalf("UploadDreamBest = %v %+v %v", updated, best, err)
+	}
+	// 同分重传幂等,不改首次达成时间
+	firstAt := s.Client().HGet(ctx, dreamNS.userKey("u_a"), "achieved_at").Val()
+	if updated, best, err := s.UploadDreamBest(ctx, userA, huge, ""); err != nil || updated || best != huge {
+		t.Fatalf("replay = %v %+v %v", updated, best, err)
+	}
+	// 更差的冥榜成绩不刷新,返回冥榜最佳而不是普通榜最佳
+	worse := sc(3, 0, 0)
+	if updated, best, err := s.UploadDreamBest(ctx, userA, worse, ""); err != nil || updated || best != huge {
+		t.Fatalf("worse dream = %v %+v %v", updated, best, err)
+	}
+	if got := s.Client().HGet(ctx, dreamNS.userKey("u_a"), "achieved_at").Val(); got != firstAt {
+		t.Errorf("achieved_at changed %s -> %s", firstAt, got)
+	}
+
+	// 普通榜不受影响,冥榜不同步 MySQL、没有地区榜
+	if ub, ok, _ := s.GetUserBest(ctx, "u_a"); !ok || ub.Score.Stage != 50 {
+		t.Errorf("ranked best = %+v", ub)
+	}
+	if ids := membersOf(t, s, globalKeyIn(baseAll)); len(ids) != 1 {
+		t.Errorf("ranked global = %v", ids)
+	}
+	if n := s.Client().SCard(ctx, keyDirtySet).Val(); n != 1 {
+		t.Errorf("dirty set size = %d, want 1 (only the ranked upload)", n)
+	}
+	if keys := s.Client().Keys(ctx, baseDream+"*prov*").Val(); len(keys) != 0 {
+		t.Errorf("dream should have no region boards: %v", keys)
+	}
+
+	// 另一位玩家只有普通榜成绩,不出现在冥榜
+	mustUpload(t, s, locFull, &vo.UserInfo{UserId: "u_b"}, sc(99, 9, 9))
+	userC := &vo.UserInfo{UserId: "u_c", UserName: "c"}
+	if _, _, err := s.UploadDreamBest(ctx, userC, sc(1, 0, 0), ""); err != nil {
+		t.Fatal(err)
+	}
+
+	boards, err := s.GetBoards(ctx, append(allRefs(vo.Nation, nil), dreamRefs()...), "u_c", 1)
+	if err != nil || len(boards) != 6 {
+		t.Fatalf("GetBoards = %d %v", len(boards), err)
+	}
+	for i, b := range boards[3:] {
+		if len(b.ScoreMetaList) != 1 || b.ScoreMetaList[0].UserInfo.UserId != "u_a" || b.ScoreMetaList[0].Score != huge {
+			t.Errorf("dream %s top = %+v", entity.Windows[i], b.ScoreMetaList)
+		}
+		// 榜外个人排名
+		if b.SelfRank != 2 || b.SelfScore != sc(1, 0, 0) {
+			t.Errorf("dream %s self = %d %+v", entity.Windows[i], b.SelfRank, b.SelfScore)
+		}
+	}
+	if g := boards[0]; g.ScoreMetaList[0].UserInfo.UserId != "u_b" || g.SelfRank != 0 || !g.SelfScore.IsZero() {
+		t.Errorf("ranked global = %+v", g)
+	}
+
+	// 没有冥榜成绩的玩家:self_rank 0、零值成绩
+	boards, err = s.GetBoards(ctx, dreamRefs(), "u_b", 10)
+	if err != nil || boards[0].SelfRank != 0 || !boards[0].SelfScore.IsZero() || len(boards[0].ScoreMetaList) != 2 {
+		t.Errorf("no dream score board = %+v %v", boards[0], err)
+	}
+}
+
+func TestResetClearsDreamBoards(t *testing.T) {
+	s := newTestStorage(t)
+	ctx := context.Background()
+	if _, _, err := s.UploadDreamBest(ctx, userA, sc(1, 0, 0), ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DeleteAllBoards(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if keys := s.Client().Keys(ctx, baseDream+"*").Val(); len(keys) != 0 {
+		t.Errorf("dream keys after reset: %v", keys)
+	}
+	ok, err := s.AcquireResetLock(ctx, "tok", time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("lock = %v %v", ok, err)
+	}
+	if _, _, err := s.uploadBest(ctx, dreamNS, nil, userA, sc(1, 0, 0), "", 1, "", "", true, ""); !errors.Is(err, repository.ErrRankResetting) {
+		t.Errorf("dream upload during reset err = %v", err)
 	}
 }
